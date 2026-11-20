@@ -17,6 +17,60 @@ final class Admin extends AbstractApi
         return $this->getService()->testConnection();
     }
 
+    public function collection_policy(array $data): bool
+    {
+        $this->requireGatewayPermission();
+        $this->checkPermissions('molliepayments', 'manage_settings');
+        $this->requireWriteRequest();
+        $enabled = $this->policyFlag($data['enabled'] ?? null);
+        $value = $data['activation_at'] ?? null;
+        $cutoff = is_string($value) ? \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $value, new \DateTimeZone('UTC')) : false;
+        if ($enabled && (!$cutoff || $cutoff->format('Y-m-d H:i:s') !== $value || $cutoff->getTimestamp() < time())) {
+            throw new InformationException('Choose a current or future UTC activation time.', [], 400);
+        }
+        $this->savePolicy(0, $enabled, $enabled ? $cutoff : null);
+
+        return true;
+    }
+
+    public function collection_pause(array $data): bool
+    {
+        $this->requireGatewayPermission();
+        $this->checkPermissions('molliepayments', 'manage_settings');
+        $this->requireWriteRequest();
+        $id = filter_var($data['client_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (!$id || !$this->di['em']->find(\Box\Mod\Client\Entity\Client::class, $id)) {
+            throw new InformationException('Unknown client.', [], 400);
+        }
+        $this->savePolicy($id, $this->policyFlag($data['paused'] ?? null), null);
+
+        return true;
+    }
+
+    private function policyFlag(mixed $value): bool
+    {
+        return match ($value) {
+            true, 1, '1' => true,
+            false, 0, '0' => false,
+            default => throw new InformationException('Expected an explicit boolean setting.', [], 400),
+        };
+    }
+
+    private function savePolicy(int $clientId, bool $present, ?\DateTimeImmutable $cutoff): void
+    {
+        $em = $this->di['em'];
+        $policy = $em->find(\Box\Mod\Molliepayments\Entity\CollectionPolicy::class, $clientId);
+        if ($present) {
+            $policy ??= new \Box\Mod\Molliepayments\Entity\CollectionPolicy();
+            $policy->clientId = $clientId;
+            $policy->activationAt = $cutoff;
+            $em->persist($policy);
+        } elseif ($policy !== null) {
+            $em->remove($policy);
+        }
+        $em->flush();
+    }
+
     public function mandate_list(array $data = []): array
     {
         $this->requireMandatePermission('view_mandates');
@@ -78,16 +132,21 @@ final class Admin extends AbstractApi
         }
         $this->checkPermissions('client', 'view');
         if ($write) {
-            // Enforce the native session nonce even when global API CSRF prevention is disabled.
-            $request = $this->di['request'];
-            $body = json_decode($request->getContent(), true);
-            $token = $request->request->all()['CSRFToken'] ?? (is_array($body) ? ($body['CSRFToken'] ?? null) : null) ?? $request->headers->get('X-CSRF-TOKEN');
-            $session = $this->di['session']->get('csrf_token');
-            $cookie = $request->cookies->get(\FOSSBilling\Core\Http\CookieNames::CSRF) ?? $request->cookies->get(\FOSSBilling\Core\Http\CookieNames::LEGACY_CSRF);
-            if (!$request->isMethod('POST') || !is_string($token) || !is_string($session) || $session === '' || !hash_equals($session, $token)
-                || ($cookie !== null && $cookie !== '' && (!is_string($cookie) || !hash_equals($session, $cookie)))) {
-                throw new InformationException('CSRF token invalid or request method unsupported.', [], 403);
-            }
+            $this->requireWriteRequest();
+        }
+    }
+
+    private function requireWriteRequest(): void
+    {
+        // Enforce the native session nonce even when global API CSRF prevention is disabled.
+        $request = $this->di['request'];
+        $body = json_decode($request->getContent(), true);
+        $token = $request->request->all()['CSRFToken'] ?? (is_array($body) ? ($body['CSRFToken'] ?? null) : null) ?? $request->headers->get('X-CSRF-TOKEN');
+        $session = $this->di['session']->get('csrf_token');
+        $cookie = $request->cookies->get(\FOSSBilling\Core\Http\CookieNames::CSRF) ?? $request->cookies->get(\FOSSBilling\Core\Http\CookieNames::LEGACY_CSRF);
+        if (!$request->isMethod('POST') || !is_string($token) || !is_string($session) || $session === '' || !hash_equals($session, $token)
+            || ($cookie !== null && $cookie !== '' && (!is_string($cookie) || !hash_equals($session, $cookie)))) {
+            throw new InformationException('CSRF token invalid or request method unsupported.', [], 403);
         }
     }
 

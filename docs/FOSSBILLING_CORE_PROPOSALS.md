@@ -76,3 +76,5 @@ Historical Mollie consent is provider-specific immutable evidence, while native 
 ## Administrator mandate management (issue #9)
 
 See [Admin mandate management](ADMIN_MANDATES.md) for post-settlement registration, targeted verification, revocation reconciliation and customer consent requirements.
+
+The Phase 1 recurring preview uses the native post-cron event, pending payment and saved-method charge queries, invoice deletion holds, subscription checks and balance repository. MolliePayments owns only its provider consent and snapshot checks and collection policy. No Core scheduler or accounting change is required.

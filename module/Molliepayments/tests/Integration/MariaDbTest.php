@@ -898,3 +898,12 @@ test('MariaDB customer lease fences late mandate workers and missing records rem
 test('MariaDB paginates customers and mandates independently within the gateway environment', function (): void {
     mollieCheckMandatePages(mollieAdminMandates(mollieOnboarding(mollieMariaContext())));
 });
+
+test('MariaDB repeated combined renewal scans preserve the original accounting and reservation', function (): void {
+    require_once dirname(__DIR__) . '/CollectionContext.php';
+    $ctx = mollieCollectionContext(mollieMariaContext(), true);
+    $snapshot = mollieFinancialSnapshot($ctx);
+    $expected = [$ctx->invoice->getId() => 'provisionally_eligible'];
+    expect($ctx->collection->batch())->toBe($expected)->and($ctx->collection->batch())->toBe($expected)
+        ->and(mollieFinancialSnapshot($ctx))->toBe($snapshot);
+});

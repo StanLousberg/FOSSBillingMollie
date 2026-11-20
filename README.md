@@ -46,3 +46,5 @@ This unofficial project is not affiliated with or endorsed by Mollie B.V. or FOS
 Source code is licensed under [Apache-2.0](LICENSE). Mollie's original logo and trademarks are separate from that license; see [BRANDING.md](docs/BRANDING.md).
 
 Pending mandate verification uses bounded native cron checks without new transactions or accounting changes. Readiness requires an explicit provider payment/mandate relation; expired pending records require manual review. See the [PR #18 final corrections and validation limits](docs/PR18_FINAL_FIXES.md); automatic collection remains disabled.
+
+The optional Phase 1 recurring preview evaluates renewal eligibility locally after native cron. Its collection policy starts disabled. See [the technical payment notes](docs/PAYMENTS.md#read-only-recurring-collection-eligibility-issue-10-phase-1) for cutoff, pause and exclusion rules.

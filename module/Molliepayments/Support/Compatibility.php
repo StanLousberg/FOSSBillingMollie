@@ -7,7 +7,7 @@ namespace Box\Mod\Molliepayments\Support;
 /** Released 0.8.9 lacks these preview-host contracts; version strings alone are insufficient. */
 final class Compatibility
 {
-    public static function assertHost(): void
+    public static function assertHost(bool $collection = false): void
     {
         $requirements = [
             \FOSSBilling\Core\Doctrine\SchemaSynchronizer::class => ['syncEntities'],
@@ -19,6 +19,15 @@ final class Compatibility
             \Box\Mod\Product\Service::class => ['getRenewalPromoAdjustments'],
             \Box\Mod\Invoice\ServicePayGateway::class => ['getPaymentAdapter', 'getSecretFields'],
         ];
+        if ($collection) {
+            $requirements[\Box\Mod\Invoice\Service::class][] = 'invoiceHasDeletionHold';
+            $requirements[\Box\Mod\Client\ServiceBalance::class][] = 'getBalanceSumByClientId';
+            $requirements += [
+                \Box\Mod\Invoice\PendingPayments::class => ['forInvoice', 'forOrder'],
+                \Box\Mod\Invoice\GatewayChargeAttempts::class => ['pending'],
+                \Box\Mod\Invoice\Repository\InvoiceItemRepository::class => ['normalizedLegacyPaidOrderReference'],
+            ];
+        }
         foreach ($requirements as $class => $methods) {
             foreach ($methods as $method) {
                 if (!method_exists($class, $method) || !(new \ReflectionMethod($class, $method))->isPublic()) {

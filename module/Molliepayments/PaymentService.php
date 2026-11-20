@@ -1122,7 +1122,7 @@ final class PaymentService
         }
     }
 
-    private function outstanding(Invoice $invoice): string
+    public function outstanding(Invoice $invoice): string
     {
         $currency = Amount::currency((string) $invoice->getCurrency());
         $client = $this->di['em']->getRepository(Client::class)->find($invoice->getClientId());
@@ -1205,6 +1205,21 @@ final class PaymentService
         }
         if (!$mode->allows($sequence)) {
             throw new \Payment_Exception($mode === PaymentMode::RecurringOnly ? 'MolliePayments requires sign-in and explicit authorization for at least one eligible recurring order. One-time-only and unsupported invoices need another payment gateway.' : 'Recurring authorization is disabled for MolliePayments. Choose Pay once or another payment gateway.', [], 409);
+        }
+    }
+
+    public function collectionGatewayMatches(array $mapping, array $attempt): bool
+    {
+        try {
+            [$gateway, $environment, $key] = $this->gateway((int) $mapping['gateway_id']);
+
+            $this->assertPaymentMode($gateway, 'first');
+
+            return $environment === $mapping['environment']
+                && hash_equals($mapping['credential_fingerprint'], hash_hmac('sha256', $mapping['id'], $key))
+                && hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key));
+        } catch (\Payment_Exception) {
+            return false;
         }
     }
 

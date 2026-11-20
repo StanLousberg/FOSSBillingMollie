@@ -38,7 +38,7 @@ final class Service implements InjectionAwareInterface
         $configuration = clone $this->di['em']->getConfiguration();
         $configuration->setMetadataCache(new \Symfony\Component\Cache\Adapter\ArrayAdapter());
         $schemaManager = new \Doctrine\ORM\EntityManager($this->di['em']->getConnection(), $configuration);
-        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class]);
+        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class, Entity\CollectionPolicy::class]);
 
         return true;
     }
@@ -95,6 +95,12 @@ final class Service implements InjectionAwareInterface
     public function payments(): PaymentService
     {
         return $this->paymentFactory !== null ? ($this->paymentFactory)($this->di) : new PaymentService($this->di);
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function evaluateRecurringCollections(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
+    {
+        (new RecurringCollectionService($this->di))->batch();
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]

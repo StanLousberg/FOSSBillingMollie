@@ -152,3 +152,5 @@ After the additive migration, open **Extensions → MolliePayments customers and
 ## Client deletion
 
 Before enabling version 0.3.1, run the module migration command above. It adds the nullable UTC column `deletion_due_at` to the Customer mapping. Existing orphaned mappings are outside this upgrade. Keep the module active and native cron running for cleanup retries. The supported host must dispatch the native before- and after-admin-client-delete events for individual and bulk deletion.
+
+Version 0.3.2 requires a module update to create the additive collection-policy table before running cron. The read-only renewal preview starts disabled. See the Phase 1 section in [PAYMENTS.md](PAYMENTS.md) for its activation and pause semantics. The tested preview host supplies native pending-payment, gateway charge, order deletion and subscription checks. Public release 0.8.9 remains outside this integration's supported host contract.
