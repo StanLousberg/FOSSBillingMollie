@@ -18,4 +18,8 @@ class CollectionPolicy
 
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     public ?\DateTimeImmutable $activationAt = null;
+
+    // No Phase 1 action sets this independent opt-in. Existing installations upgrade with NULL.
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $chargeActivationAt = null;
 }

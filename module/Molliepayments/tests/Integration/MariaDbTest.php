@@ -907,3 +907,23 @@ test('MariaDB repeated combined renewal scans preserve the original accounting a
     expect($ctx->collection->batch())->toBe($expected)->and($ctx->collection->batch())->toBe($expected)
         ->and(mollieFinancialSnapshot($ctx))->toBe($snapshot);
 });
+
+test('MariaDB can preview an issued native renewal without assigning its gateway', function (): void {
+    require_once dirname(__DIR__) . '/CollectionContext.php';
+    $ctx = mollieCollectionContext(mollieMariaContext());
+    $invoice = mollieNativeRenewal($ctx);
+    expect($ctx->collection->cronPage()[$invoice->getId()])->toBe('provisionally_eligible')
+        ->and($ctx->db->fetchOne('SELECT gateway_id FROM invoice WHERE id = ?', [$invoice->getId()]))->toBeNull();
+});
+
+test('MariaDB upgrades an enabled preview and a paused client with charge activation closed', function (): void {
+    $ctx = mollieMariaContext();
+    // Reproduce the 0.3.2 table in the disposable MariaDB fixture.
+    $ctx->db->executeStatement('ALTER TABLE molliepayments_collection_policy DROP COLUMN charge_activation_at');
+    $ctx->db->insert('molliepayments_collection_policy', ['client_id' => 0, 'activation_at' => '2026-01-01 00:00:00']);
+    $ctx->db->insert('molliepayments_collection_policy', ['client_id' => $ctx->client->getId()]);
+    $ctx->services['molliepayments']->update();
+    $ctx->services['molliepayments']->update();
+    expect($ctx->db->fetchFirstColumn('SELECT charge_activation_at FROM molliepayments_collection_policy ORDER BY client_id'))->toBe([null, null])
+        ->and($ctx->db->fetchOne('SELECT activation_at FROM molliepayments_collection_policy WHERE client_id = 0'))->toBe('2026-01-01 00:00:00');
+});

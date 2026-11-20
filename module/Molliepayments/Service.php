@@ -100,7 +100,16 @@ final class Service implements InjectionAwareInterface
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
     public function evaluateRecurringCollections(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
     {
-        (new RecurringCollectionService($this->di))->batch();
+        try {
+            (new RecurringCollectionService($this->di))->cronPage();
+        } catch (\Throwable) {
+            // A preview failure must never interrupt other post-cron listeners.
+            try {
+                $this->di['logger']->warning('MolliePayments recurring preview unavailable.');
+            } catch (\Throwable) {
+                // Logging may depend on the same unavailable host service.
+            }
+        }
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]

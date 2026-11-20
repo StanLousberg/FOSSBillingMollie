@@ -6,6 +6,7 @@ namespace Box\Mod\Molliepayments;
 
 use Box\Mod\Invoice\Entity\Invoice;
 use Box\Mod\Invoice\Entity\InvoiceItem;
+use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\GatewayChargeAttempts;
 use Box\Mod\Invoice\PendingPayments;
 use Box\Mod\Invoice\Repository\InvoiceItemRepository;
@@ -25,25 +26,65 @@ final class RecurringCollectionService
     /** Keyset page of provisional outcomes, keyed by native invoice ID. */
     public function batch(int $afterId = 0, int $limit = 25): array
     {
-        $em = $this->di['em'];
-        $db = $em->getConnection();
-        $cutoff = $db->fetchOne('SELECT activation_at FROM molliepayments_collection_policy WHERE client_id = 0');
-        if (!$cutoff || $cutoff > Timestamps::now()) {
+        $cutoff = $this->previewCutoff();
+
+        return $cutoff === null ? [] : $this->page($cutoff, $afterId, PHP_INT_MAX, max(1, min(100, $limit)));
+    }
+
+    /** Advance one finite pass through native primary keys, including excluded invoices. */
+    public function cronPage(): array
+    {
+        $cutoff = $this->previewCutoff();
+        if ($cutoff === null) {
             return [];
         }
+        $db = $this->di['em']->getConnection();
+        $pool = $this->di['cache'];
+        $item = $pool->getItem('molliepayments.preview.' . hash('sha256', $cutoff));
+        [$after, $end] = $item->get() ?? [0, 0];
+        if ($after >= $end) {
+            $after = 0;
+            $end = (int) $db->fetchOne('SELECT MAX(id) FROM invoice');
+        }
+        $ids = $db->fetchFirstColumn('SELECT id FROM invoice WHERE id > ? AND id <= ? ORDER BY id LIMIT 25', [$after, $end]);
+        $last = $ids === [] ? $end : (int) end($ids);
+        $results = $this->page($cutoff, $after, $last, 25);
+        $item->set([$last, $end])->expiresAfter(null);
+        if (!$pool->save($item)) {
+            throw new \RuntimeException('Preview cursor unavailable.');
+        }
+
+        return $results;
+    }
+
+    private function previewCutoff(): ?string
+    {
+        $cutoff = $this->di['em']->getConnection()->fetchOne('SELECT activation_at FROM molliepayments_collection_policy WHERE client_id = 0');
+
+        return $cutoff && $cutoff <= Timestamps::now() ? $cutoff : null;
+    }
+
+    private function page(string $cutoff, int $afterId, int $end, int $limit): array
+    {
         Support\Compatibility::assertHost(collection: true);
-        $limit = max(1, min(100, $limit));
-        $ids = $db->fetchFirstColumn("SELECT i.id FROM invoice i JOIN client c ON c.id = i.client_id AND c.status = 'active' JOIN pay_gateway g ON g.id = i.gateway_id
-            WHERE i.id > ? AND i.issued = TRUE AND i.status = 'unpaid' AND i.replaced_by_invoice_id IS NULL
+        $em = $this->di['em'];
+        $db = $em->getConnection();
+        $ids = $db->fetchFirstColumn("SELECT i.id FROM invoice i JOIN client c ON c.id = i.client_id AND c.status = 'active' LEFT JOIN pay_gateway g ON g.id = i.gateway_id
+            WHERE i.id > ? AND i.id <= ? AND i.issued = TRUE AND i.status = 'unpaid' AND i.replaced_by_invoice_id IS NULL
             AND i.paid_at IS NULL AND i.subscription_payment_draft = FALSE AND i.debit_note_for_invoice_id IS NULL AND i.credit_note_for_invoice_id IS NULL
-            AND i.created_at > ? AND i.due_at <= ? AND g.gateway = 'MolliePayments' AND g.enabled = TRUE
-            ORDER BY i.id LIMIT $limit", [$afterId, Timestamps::hostCutoff($cutoff), date('Y-m-d H:i:s')]);
+            AND i.created_at > ? AND i.due_at <= ? AND (i.gateway_id IS NULL OR (g.gateway = 'MolliePayments' AND g.enabled = TRUE))
+            ORDER BY i.id LIMIT $limit", [$afterId, $end, Timestamps::hostCutoff($cutoff), date('Y-m-d H:i:s')]);
         $results = [];
         foreach ($ids as $id) {
-            $invoice = $em->find(Invoice::class, (int) $id);
-            if ($invoice !== null) {
-                $em->refresh($invoice);
-                $results[$id] = $this->reason($invoice);
+            try {
+                $invoice = $em->find(Invoice::class, (int) $id);
+                if ($invoice !== null) {
+                    $em->refresh($invoice);
+                    $results[$id] = $this->reason($invoice);
+                }
+            } catch (\Throwable) {
+                $results[$id] = 'evaluation_failed';
+                $this->di['logger']->warning('MolliePayments preview could not evaluate invoice {id}.', ['id' => (int) $id]);
             }
         }
 
@@ -59,10 +100,32 @@ final class RecurringCollectionService
         if ($db->fetchOne('SELECT 1 FROM molliepayments_collection_policy WHERE client_id = ?', [$client])) {
             return 'customer_paused';
         }
+        $gateway = $invoice->getGateway();
+        if ($gateway === null) {
+            $enabled = $em->getRepository(PayGateway::class)->findBy(['gateway' => 'MolliePayments', 'enabled' => true], null, 2);
+            if (count($enabled) !== 1) {
+                return 'gateway_unavailable';
+            }
+            $gateway = $enabled[0];
+            $em->refresh($gateway);
+            if ($db->fetchOne("SELECT 1 FROM molliepayments_customer WHERE client_id = ? AND status <> 'deleted'
+                AND (gateway_id <> ? OR environment <> ?) LIMIT 1", [$client, $gateway->getId(), $gateway->isTestMode() ? 'test' : 'live'])) {
+                return 'customer_mapping';
+            }
+            if ($db->fetchOne("SELECT 1 FROM pay_gateway_customer WHERE client_id = ? AND saved_cards = TRUE
+                AND default_payment_method IS NOT NULL AND default_payment_method <> '' LIMIT 1", [$client])) {
+                return 'competing_payment';
+            }
+        } else {
+            $em->refresh($gateway);
+        }
+        if (!$gateway->isEnabled() || $gateway->getGateway() !== 'MolliePayments') {
+            return 'gateway_unavailable';
+        }
         if (PendingPayments::forInvoice($db, $id) || GatewayChargeAttempts::pending($db, $id)
             || (new AttemptRepository($db))->active($id)
             || $db->fetchOne('SELECT 1 FROM invoice_card_charge WHERE invoice_id = ? AND attempts > 0', [$id])
-            || $db->fetchOne('SELECT 1 FROM ' . $db->quoteSingleIdentifier('transaction') . ' WHERE invoice_id = ?', [$id])) {
+            || $this->hasCompetingTransaction($invoice, $gateway)) {
             return 'competing_payment';
         }
         $native = $this->di['mod_service']('Invoice');
@@ -73,8 +136,7 @@ final class RecurringCollectionService
             || $this->di['mod_service']('Client', 'Balance')->getBalanceSumByClientId($client) > 0) {
             return 'account_credit';
         }
-        $gateway = $invoice->getGateway();
-        if (!$gateway || !$gateway->isAllowSingle() || !in_array($invoice->getCurrency(), $this->di['mod_service']('Invoice', 'PayGateway')->getAcceptedCurrencies($gateway), true)) {
+        if (!$gateway->isAllowSingle() || !in_array($invoice->getCurrency(), $this->di['mod_service']('Invoice', 'PayGateway')->getAcceptedCurrencies($gateway), true)) {
             return 'gateway_unavailable';
         }
         $payments = new PaymentService($this->di);
@@ -121,6 +183,32 @@ final class RecurringCollectionService
         }
 
         return $this->authorizationReason($invoice, $mapping, $orders, $payments);
+    }
+
+    private function hasCompetingTransaction(Invoice $invoice, PayGateway $gateway): bool
+    {
+        $db = $this->di['em']->getConnection();
+        $table = $db->quoteSingleIdentifier('transaction');
+        // processTransaction() records verified terminal non-payments as processed zero-value callbacks.
+        $rows = $db->fetchAllAssociative("SELECT t.status, t.txn_status, t.txn_id, t.currency, t.type, t.amount, t.error, t.error_code,
+                a.payment_id, a.status AS provider_status, a.currency AS provider_currency
+            FROM $table t LEFT JOIN molliepayments_attempt a ON a.invoice_id = t.invoice_id AND a.gateway_id = t.gateway_id
+                AND a.payment_id = t.txn_id AND a.gateway_id = ? AND a.client_id = ? AND a.environment = ?
+                AND a.active_invoice IS NULL AND a.settled_transaction_id IS NULL AND a.error IS NULL
+            WHERE t.invoice_id = ? ORDER BY t.id LIMIT 26", [$gateway->getId(), $invoice->getClientId(), $gateway->isTestMode() ? 'test' : 'live', $invoice->getId()]);
+        if (count($rows) > 25) {
+            return true;
+        }
+        foreach ($rows as $row) {
+            if ($row['status'] !== 'processed' || $row['type'] !== \Payment_Transaction::TXTYPE_UNKNOWN
+                || $row['error'] !== null || $row['error_code'] !== null || $row['amount'] === null || Support\Amount::minor((string) $row['amount']) !== 0
+                || !in_array($row['txn_status'], ['failed', 'expired', 'canceled'], true) || $row['provider_status'] !== $row['txn_status']
+                || $row['payment_id'] !== $row['txn_id'] || $row['provider_currency'] !== $row['currency'] || $row['currency'] !== $invoice->getCurrency()) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function authorizationReason(Invoice $invoice, array $mapping, array $orders, PaymentService $payments): string

@@ -66,7 +66,7 @@ test('collection excludes invoices without matching policy scope and authoritati
     ['currency', 'gateway_unavailable'], ['zero', 'unsupported_balance'], ['deposit', 'unsupported_balance'],
     ['old_key', 'customer_mapping'], ['rejected', 'mandate_unavailable'], ['balance', 'account_credit'], ['reserved', 'competing_payment'], ['gateway_disabled', null], ['unissued', null],
     ['replaced', null], ['foreign_gateway', null], ['changed_environment', 'customer_mapping'], ['unrelated', 'missing_authorization'], ['cancelled', 'ineligible_order'],
-    ['disabled', null], ['cutoff', null], ['future', null], ['unset', null], ['paused', 'customer_paused'],
+    ['disabled', null], ['cutoff', null], ['future', null], ['unset', 'provisionally_eligible'], ['paused', 'customer_paused'],
     ['partial', 'unsupported_balance'], ['credit', 'account_credit'], ['competing', 'competing_payment'], ['hold', 'deletion_hold'],
     ['first', 'unsupported_line'], ['custom', 'unsupported_line'], ['period', 'ineligible_order'], ['owner', 'ineligible_order'],
     ['product', 'missing_authorization'], ['v2', 'missing_authorization'], ['v3', 'missing_authorization'], ['absent', 'missing_authorization'],
@@ -170,3 +170,102 @@ test('policy actions reject guest identity and missing write nonce before updati
         ->toThrow(FOSSBilling\Core\Exception\InformationException::class, $guest ? 'Administrator authentication' : 'CSRF')
         ->and($ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_collection_policy'))->toBe($before);
 })->with(['collection_pause', 'collection_policy'])->with([false, true]);
+
+test('native renewals infer only a unique gateway and Customer without binding the invoice', function (string $case): void {
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    $invoice = mollieNativeRenewal($ctx);
+    $id = $invoice->getId();
+    $gateway = clone $ctx->gateway;
+    if ($case === 'foreign') {
+        $gateway->setGateway('Other');
+        $invoice->setGateway($gateway);
+    }
+    if (in_array($case, ['foreign', 'ambiguous_gateway'], true)) {
+        $ctx->em->persist($gateway);
+        $ctx->em->flush();
+    }
+    if ($case === 'saved_method') {
+        $ctx->db->insert('pay_gateway_customer', ['client_id' => $ctx->client->getId(), 'pay_gateway_id' => $ctx->gateway->getId(),
+            'saved_cards' => 1, 'external_customer_id' => 'fixture', 'default_payment_method' => 'fixture']);
+    }
+    if ($case === 'ambiguous_mapping') {
+        $row = $ctx->db->fetchAssociative('SELECT * FROM molliepayments_customer');
+        $row['id'] = bin2hex(random_bytes(16));
+        $row['idempotency_key'] = $row['id'];
+        $row['environment'] = 'live';
+        $ctx->db->insert('molliepayments_customer', $row);
+    }
+    $reason = $ctx->collection->batch()[$id] ?? null;
+    expect($reason)->toBe(match ($case) {
+        'unique' => 'provisionally_eligible',
+        'saved_method' => 'competing_payment',
+        'ambiguous_gateway' => 'gateway_unavailable',
+        'ambiguous_mapping' => 'customer_mapping',
+        'foreign' => null,
+    });
+    $ctx->em->refresh($invoice);
+    expect($invoice->getGateway()?->getId())->toBe($case === 'foreign' ? $gateway->getId() : null);
+})->with(['unique', 'foreign', 'ambiguous_gateway', 'ambiguous_mapping', 'saved_method']);
+
+test('cron advances past excluded invoices and wraps a finite scan without financial writes', function (): void {
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    for ($i = 0; $i < 32; ++$i) {
+        mollieAdditionalRecurringInvoice($ctx);
+        $ctx->invoice->setDueAt(new DateTimeImmutable('-1 day'));
+    }
+    $ctx->em->flush();
+    $invoice = mollieNativeRenewal($ctx);
+    $before = mollieFinancialSnapshot($ctx);
+    $first = $ctx->collection->cronPage();
+    expect($first)->not->toHaveKey($invoice->getId())
+        ->and($ctx->collection->cronPage()[$invoice->getId()])->toBe('provisionally_eligible')
+        ->and($ctx->collection->cronPage())->toBe($first)
+        ->and(mollieFinancialSnapshot($ctx))->toBe($before);
+});
+
+test('a preview failure leaves later native event listeners runnable', function (): void {
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    $ctx->db->executeStatement('DROP TABLE molliepayments_collection_policy');
+    $service = new Box\Mod\Molliepayments\Service();
+    $service->setDi($ctx->di);
+    $event = Box\Mod\Cron\Event\AfterAdminCronRunEvent::class;
+    $ctx->di['event_dispatcher']->addListener($event, $service->evaluateRecurringCollections(...));
+    $calls = 0;
+    $ctx->di['event_dispatcher']->addListener($event, static function () use (&$calls): void { ++$calls; });
+    $ctx->di['event_dispatcher']->dispatch(new $event());
+    expect($calls)->toBe(1)->and(json_encode($ctx->di['logger']->calls))->toContain('recurring preview unavailable')->not->toContain('no such table');
+});
+
+test('preview activation and legacy cutoff rows never grant charge activation', function (): void {
+    require_once dirname(__DIR__) . '/AdminMandateContext.php';
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    expect($ctx->db->fetchOne('SELECT charge_activation_at FROM molliepayments_collection_policy WHERE client_id = 0'))->toBeNull();
+    mollieAdminMandates($ctx, false);
+    $api = mollieMandateAdminApi($ctx, 'collection_policy', ['CSRFToken' => 'disposable-admin-nonce']);
+    $api->collection_policy(['enabled' => true, 'activation_at' => gmdate('Y-m-d H:i:s', time() + 120), 'charge_activation_at' => '2000-01-01 00:00:00']);
+    expect($ctx->db->fetchOne('SELECT charge_activation_at FROM molliepayments_collection_policy WHERE client_id = 0'))->toBeNull();
+});
+
+test('only a matching authenticated terminal attempt excuses a zero-value processed callback', function (string $status): void {
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    $ctx->status = 'open';
+    $ctx->paymentId = 'tr_terminal';
+    $id = $ctx->invoice->getId();
+    $ctx->payments->checkout($id, $ctx->gateway->getId());
+    $ctx->status = $status;
+    $tx = mollieWebhook($ctx);
+    expect($ctx->collection->batch()[$id])->toBe('provisionally_eligible');
+    $tx->setTxnId('tr_TERMINAL');
+    $ctx->em->flush();
+    expect($ctx->collection->batch()[$id])->toBe('competing_payment');
+})->with(['failed', 'expired', 'canceled']);
+
+test('an unreadable invoice fails closed without exposing exception text or skipping its successor', function (): void {
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    $bad = $ctx->invoice;
+    $good = mollieNativeRenewal($ctx);
+    $ctx->invoiceService->shouldReceive('invoiceHasDeletionHold')->with($bad)->andThrow(new RuntimeException('private-fixture-message'));
+    $page = $ctx->collection->cronPage();
+    expect($page[$bad->getId()])->toBe('evaluation_failed')->and($page[$good->getId()])->toBe('provisionally_eligible')
+        ->and(json_encode($ctx->di['logger']->calls))->not->toContain('private-fixture-message');
+});
