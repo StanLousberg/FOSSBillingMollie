@@ -55,3 +55,27 @@ function mollieNativeRenewal(object $ctx): object
 
     return $invoice;
 }
+
+function mollieCheckIssuedRenewalHold(object $ctx, string $name, string $value): void
+{
+    $id = $ctx->invoice->getId();
+    $orderId = $ctx->db->fetchOne('SELECT rel_id FROM invoice_item WHERE invoice_id = ? AND rel_id <> ?', [$id, (string) $ctx->order->getId()]);
+    expect((int) $orderId)->not->toBe($ctx->order->getId());
+    $snapshot = static fn () => [mollieFinancialSnapshot($ctx), $ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_attempt'),
+        $ctx->requests, $ctx->customerRequests, $ctx->mandateRequests];
+    $before = $snapshot();
+    expect($ctx->collection->cronPage())->toBe([$id => 'provisionally_eligible']);
+    if ($name === 'request') {
+        $ctx->db->insert('client_order_cancel_request', ['client_order_id' => $orderId, 'client_id' => $ctx->client->getId(), 'status' => 'pending']);
+    } else {
+        $ctx->db->insert('client_order_meta', ['client_order_id' => $orderId, 'name' => $name, 'value' => $value]);
+    }
+    expect($ctx->collection->cronPage())->toBe([$id => 'renewal_cancellation_hold'])
+        ->and($ctx->collection->batch())->toBe([$id => 'renewal_cancellation_hold']);
+    if ($name === 'request') {
+        $ctx->db->update('client_order_cancel_request', ['status' => 'withdrawn'], ['client_order_id' => $orderId]);
+    } else {
+        $ctx->db->update('client_order_meta', ['value' => '0'], ['client_order_id' => $orderId, 'name' => $name]);
+    }
+    expect($ctx->collection->cronPage())->toBe([$id => 'provisionally_eligible'])->and($snapshot())->toBe($before);
+}

@@ -927,3 +927,8 @@ test('MariaDB upgrades an enabled preview and a paused client with charge activa
     expect($ctx->db->fetchFirstColumn('SELECT charge_activation_at FROM molliepayments_collection_policy ORDER BY client_id'))->toBe([null, null])
         ->and($ctx->db->fetchOne('SELECT activation_at FROM molliepayments_collection_policy WHERE client_id = 0'))->toBe('2026-01-01 00:00:00');
 });
+
+test('MariaDB sees a cancellation hold added and withdrawn after a combined invoice was issued', function (): void {
+    require_once dirname(__DIR__) . '/CollectionContext.php';
+    mollieCheckIssuedRenewalHold(mollieCollectionContext(mollieMariaContext(), true), 'request', 'pending');
+});

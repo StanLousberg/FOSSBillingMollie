@@ -15,7 +15,10 @@ use Box\Mod\Molliepayments\Repository\CustomerRepository;
 use Box\Mod\Molliepayments\Repository\MandateRepository;
 use Box\Mod\Molliepayments\Support\RecurringEligibility;
 use Box\Mod\Molliepayments\Support\Timestamps;
+use Box\Mod\Order\Entity\ClientOrderCancelRequest;
 use Box\Mod\Order\Entity\Order;
+use Box\Mod\Order\Entity\OrderMeta;
+use Box\Mod\Order\Service as OrderService;
 
 final class RecurringCollectionService
 {
@@ -28,10 +31,10 @@ final class RecurringCollectionService
     {
         $cutoff = $this->previewCutoff();
 
-        return $cutoff === null ? [] : $this->page($cutoff, $afterId, PHP_INT_MAX, max(1, min(100, $limit)));
+        return $cutoff === null ? [] : $this->evaluate($this->candidateIds($cutoff, $afterId, PHP_INT_MAX, max(1, min(100, $limit))));
     }
 
-    /** Advance one finite pass through native primary keys, including excluded invoices. */
+    /** Advance past every selected renewal, including those excluded during evaluation. */
     public function cronPage(): array
     {
         $cutoff = $this->previewCutoff();
@@ -46,9 +49,9 @@ final class RecurringCollectionService
             $after = 0;
             $end = (int) $db->fetchOne('SELECT MAX(id) FROM invoice');
         }
-        $ids = $db->fetchFirstColumn('SELECT id FROM invoice WHERE id > ? AND id <= ? ORDER BY id LIMIT 25', [$after, $end]);
-        $last = $ids === [] ? $end : (int) end($ids);
-        $results = $this->page($cutoff, $after, $last, 25);
+        $ids = $this->candidateIds($cutoff, $after, $end, 25, renewalsOnly: true);
+        $last = count($ids) < 25 ? $end : (int) end($ids);
+        $results = $this->evaluate($ids);
         $item->set([$last, $end])->expiresAfter(null);
         if (!$pool->save($item)) {
             throw new \RuntimeException('Preview cursor unavailable.');
@@ -64,16 +67,24 @@ final class RecurringCollectionService
         return $cutoff && $cutoff <= Timestamps::now() ? $cutoff : null;
     }
 
-    private function page(string $cutoff, int $afterId, int $end, int $limit): array
+    private function candidateIds(string $cutoff, int $afterId, int $end, int $limit, bool $renewalsOnly = false): array
     {
         Support\Compatibility::assertHost(collection: true);
         $em = $this->di['em'];
         $db = $em->getConnection();
-        $ids = $db->fetchFirstColumn("SELECT i.id FROM invoice i JOIN client c ON c.id = i.client_id AND c.status = 'active' LEFT JOIN pay_gateway g ON g.id = i.gateway_id
+        // The diagnostic batch also explains non-renewal lines. Cron spends its budget only on renewals.
+        $renewal = $renewalsOnly ? "AND EXISTS (SELECT 1 FROM invoice_item ii WHERE ii.invoice_id = i.id AND ii.type = 'order' AND ii.task = 'renew')" : '';
+
+        return $db->fetchFirstColumn("SELECT i.id FROM invoice i JOIN client c ON c.id = i.client_id AND c.status = 'active' LEFT JOIN pay_gateway g ON g.id = i.gateway_id
             WHERE i.id > ? AND i.id <= ? AND i.issued = TRUE AND i.status = 'unpaid' AND i.replaced_by_invoice_id IS NULL
             AND i.paid_at IS NULL AND i.subscription_payment_draft = FALSE AND i.debit_note_for_invoice_id IS NULL AND i.credit_note_for_invoice_id IS NULL
             AND i.created_at > ? AND i.due_at <= ? AND (i.gateway_id IS NULL OR (g.gateway = 'MolliePayments' AND g.enabled = TRUE))
-            ORDER BY i.id LIMIT $limit", [$afterId, $end, Timestamps::hostCutoff($cutoff), date('Y-m-d H:i:s')]);
+            $renewal ORDER BY i.id LIMIT $limit", [$afterId, $end, Timestamps::hostCutoff($cutoff), date('Y-m-d H:i:s')]);
+    }
+
+    private function evaluate(array $ids): array
+    {
+        $em = $this->di['em'];
         $results = [];
         foreach ($ids as $id) {
             try {
@@ -161,6 +172,13 @@ final class RecurringCollectionService
             if (!$order || $order->getStatus() !== Order::STATUS_ACTIVE || $order->getInvoiceOption() !== 'issue-invoice' || !$item->getPeriod() || $item->getPeriod() !== $order->getPeriod()
                 || $order->getCurrency() !== $invoice->getCurrency() || $order->getClientId() !== $client || $order->getUnpaidInvoiceId() !== $id) {
                 return 'ineligible_order';
+            }
+            // Core's hasRenewalHold() is private. Read the same live request and metadata after issuance.
+            $meta = $em->getRepository(OrderMeta::class);
+            if ($em->getRepository(ClientOrderCancelRequest::class)->findPendingByOrderId($orderId) !== null
+                || $meta->findOneBy(['order' => $order, 'name' => OrderService::META_CANCEL_AT_PERIOD_END, 'value' => '1']) !== null
+                || $meta->findOneBy(['order' => $order, 'name' => OrderService::META_SCHEDULED_CANCEL_CLAIM, 'value' => ['1', '2']]) !== null) {
+                return 'renewal_cancellation_hold';
             }
             // Core can contact Stripe to confirm a canceled subscription. Any local association requires review here.
             $legacy = InvoiceItemRepository::normalizedLegacyPaidOrderReference($db, 'line.rel_id');

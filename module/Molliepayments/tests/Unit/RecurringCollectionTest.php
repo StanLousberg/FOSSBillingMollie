@@ -209,18 +209,44 @@ test('native renewals infer only a unique gateway and Customer without binding t
 
 test('cron advances past excluded invoices and wraps a finite scan without financial writes', function (): void {
     $ctx = mollieCollectionContext(molliePaymentContext());
-    for ($i = 0; $i < 32; ++$i) {
+    // Historical receipts and non-renewal invoices must not consume any of the 25 places.
+    for ($i = 0; $i < 150; ++$i) {
         mollieAdditionalRecurringInvoice($ctx);
         $ctx->invoice->setDueAt(new DateTimeImmutable('-1 day'));
+        if ($i < 120) {
+            $ctx->item->setTask('renew');
+            $ctx->invoice->setStatus('paid')->setCreatedAt(new DateTimeImmutable('-1 year'));
+        } elseif ($i < 130) {
+            $ctx->item->setTask('renew');
+            $ctx->invoice->setCreatedAt(new DateTimeImmutable('-1 day'));
+        }
+    }
+    for ($i = 0; $i < 32; ++$i) {
+        mollieAdditionalRecurringInvoice($ctx);
+        $ctx->item->setTask('renew');
+        $ctx->invoice->setDueAt(new DateTimeImmutable('-1 day'));
+        if ($i === 0) {
+            $laterDue = $ctx->invoice;
+            $laterDue->setDueAt(new DateTimeImmutable('+1 day'));
+        }
     }
     $ctx->em->flush();
     $invoice = mollieNativeRenewal($ctx);
     $before = mollieFinancialSnapshot($ctx);
     $first = $ctx->collection->cronPage();
-    expect($first)->not->toHaveKey($invoice->getId())
+    expect($first)->toHaveCount(25)->not->toHaveKey($laterDue->getId())->not->toHaveKey($invoice->getId())
         ->and($ctx->collection->cronPage()[$invoice->getId()])->toBe('provisionally_eligible')
         ->and($ctx->collection->cronPage())->toBe($first)
         ->and(mollieFinancialSnapshot($ctx))->toBe($before);
+    $laterDue->setDueAt(new DateTimeImmutable('-1 minute'));
+    mollieAdditionalRecurringInvoice($ctx);
+    $ctx->item->setTask('renew');
+    $ctx->invoice->setDueAt(new DateTimeImmutable('-1 day'));
+    $ctx->em->flush();
+    $newId = $ctx->invoice->getId();
+    expect($ctx->collection->cronPage())->not->toHaveKey($laterDue->getId())->not->toHaveKey($newId)
+        ->and($ctx->collection->cronPage())->toHaveKey($laterDue->getId())
+        ->and($ctx->collection->cronPage())->toHaveKey($newId);
 });
 
 test('a preview failure leaves later native event listeners runnable', function (): void {
@@ -269,3 +295,7 @@ test('an unreadable invoice fails closed without exposing exception text or skip
     expect($page[$bad->getId()])->toBe('evaluation_failed')->and($page[$good->getId()])->toBe('provisionally_eligible')
         ->and(json_encode($ctx->di['logger']->calls))->not->toContain('private-fixture-message');
 });
+
+test('a live cancellation hold on one combined renewal order blocks collection until resolved', function (string $name, string $value): void {
+    mollieCheckIssuedRenewalHold(mollieCollectionContext(molliePaymentContext(), true), $name, $value);
+})->with([['request', 'pending'], ['cancel_at_period_end', '1'], ['scheduled_cancel_claim', '1'], ['scheduled_cancel_claim', '2']]);
