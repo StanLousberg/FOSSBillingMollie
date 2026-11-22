@@ -91,7 +91,8 @@ final class RecurringCollectionService
                 $invoice = $em->find(Invoice::class, (int) $id);
                 if ($invoice !== null) {
                     $em->refresh($invoice);
-                    $results[$id] = $this->reason($invoice);
+                    $eligibility = $this->eligibility($invoice);
+                    $results[$id] = is_array($eligibility) ? 'provisionally_eligible' : $eligibility;
                 }
             } catch (\Throwable) {
                 $results[$id] = 'evaluation_failed';
@@ -102,7 +103,30 @@ final class RecurringCollectionService
         return $results;
     }
 
-    private function reason(Invoice $invoice): string
+    /** Internal creation gate. The caller repeats this under the native invoice lock before reserving. */
+    public function chargeContext(Invoice $invoice): array
+    {
+        $policy = $this->di['em']->getConnection()->fetchAssociative('SELECT activation_at, charge_activation_at FROM molliepayments_collection_policy WHERE client_id = 0');
+        foreach (['activation_at', 'charge_activation_at'] as $field) {
+            $value = $policy[$field] ?? null;
+            $instant = is_string($value) ? \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $value, new \DateTimeZone('UTC')) : false;
+            if (!$instant || $instant->format('Y-m-d H:i:s') !== $value || $value > Timestamps::now()) {
+                throw new \Payment_Exception('Recurring payment creation is disabled.', [], 409);
+            }
+        }
+        $id = (int) $invoice->getId();
+        if (!$this->candidateIds(max($policy), $id - 1, $id, 1, renewalsOnly: true)) {
+            throw new \Payment_Exception('Invoice is outside the recurring charge policy.', [], 409);
+        }
+        $context = $this->eligibility($invoice);
+        if (!is_array($context)) {
+            throw new \Payment_Exception('Invoice is ineligible for recurring collection: ' . $context, [], 409);
+        }
+
+        return $context;
+    }
+
+    private function eligibility(Invoice $invoice): string|array
     {
         $em = $this->di['em'];
         $db = $em->getConnection();
@@ -150,15 +174,23 @@ final class RecurringCollectionService
         if (!$gateway->isAllowSingle() || !in_array($invoice->getCurrency(), $this->di['mod_service']('Invoice', 'PayGateway')->getAcceptedCurrencies($gateway), true)) {
             return 'gateway_unavailable';
         }
+        $items = $native->getInvoiceItemRepository()->findByInvoiceId($id);
+        foreach ($items as $item) {
+            $em->refresh($item);
+        }
+        $customer = $em->find(\Box\Mod\Client\Entity\Client::class, $client);
+        if ($customer === null) {
+            return 'unsupported_balance';
+        }
+        $em->refresh($customer);
         $payments = new PaymentService($this->di);
         try {
-            $payments->outstanding($invoice);
+            $amount = $payments->outstanding($invoice);
         } catch (\Payment_Exception) {
             return 'unsupported_balance';
         }
         $orders = [];
-        foreach ($native->getInvoiceItemRepository()->findByInvoiceId($id) as $item) {
-            $em->refresh($item);
+        foreach ($items as $item) {
             $orderId = $item->getOrderId() ?? \Box\Mod\Invoice\ServiceInvoiceItem::resolveOrderReference($item->getType(), $item->getUnit(), $item->getRelId());
             if (!$orderId || $item->getType() !== InvoiceItem::TYPE_ORDER || $item->getTask() !== InvoiceItem::TASK_RENEW
                 || $item->getStatus() !== InvoiceItem::STATUS_PENDING_PAYMENT
@@ -200,7 +232,7 @@ final class RecurringCollectionService
             return 'customer_mapping';
         }
 
-        return $this->authorizationReason($invoice, $mapping, $orders, $payments);
+        return $this->authorization($invoice, $mapping, $orders, $payments, $amount);
     }
 
     private function hasCompetingTransaction(Invoice $invoice, PayGateway $gateway): bool
@@ -229,7 +261,7 @@ final class RecurringCollectionService
         return false;
     }
 
-    private function authorizationReason(Invoice $invoice, array $mapping, array $orders, PaymentService $payments): string
+    private function authorization(Invoice $invoice, array $mapping, array $orders, PaymentService $payments, string $amount): string|array
     {
         $em = $this->di['em'];
         $db = $em->getConnection();
@@ -282,6 +314,9 @@ final class RecurringCollectionService
             return 'mandate_unavailable';
         }
 
-        return 'provisionally_eligible';
+        return ['invoice_id' => (int) $invoice->getId(), 'client_id' => $client, 'gateway_id' => (int) $mapping['gateway_id'],
+            'environment' => $mapping['environment'], 'mapping_id' => $mapping['id'], 'customer_id' => $mapping['customer_id'],
+            'profile_id' => $mapping['profile_id'], 'mandate_id' => $proof['mandate_id'], 'first_attempt_id' => $proof['id'],
+            'first_payment_id' => $proof['payment_id'], 'method' => $mandate['method'], 'amount' => $amount, 'currency' => $invoice->getCurrency()];
     }
 }

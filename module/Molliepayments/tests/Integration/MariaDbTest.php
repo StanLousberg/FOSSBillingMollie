@@ -932,3 +932,43 @@ test('MariaDB sees a cancellation hold added and withdrawn after a combined invo
     require_once dirname(__DIR__) . '/CollectionContext.php';
     mollieCheckIssuedRenewalHold(mollieCollectionContext(mollieMariaContext(), true), 'request', 'pending');
 });
+
+test('MariaDB competing recurring creators and cron make one POST against a committed renewal reservation', function (): void {
+    require_once dirname(__DIR__) . '/RecurringCreationContext.php';
+    $ctx = mollieRecurringFixture(mollieMariaContext(), true);
+    $id = $ctx->invoice->getId();
+    $before = mollieFinancialSnapshot($ctx);
+    $ctx->db->close();
+    $posts = tempnam(sys_get_temp_dir(), 'mp-recurring-');
+    try {
+        $worker = static function () use ($id, $posts): void {
+            $child = mollieOnboarding(mollieMariaContext(false, $id), false);
+            mollieRecurringTransport($child);
+            $child->mutatePayment = static function ($payment) use ($posts) {
+                file_put_contents($posts, "POST\n", FILE_APPEND | LOCK_EX);
+
+                return $payment;
+            };
+            try {
+                $child->payments->createRecurring($id);
+            } catch (Payment_Exception $error) {
+                if (!str_contains($error->getMessage(), 'in progress') && !str_contains($error->getMessage(), 'competing_payment')) {
+                    throw $error;
+                }
+            }
+        };
+        $cron = static function () use ($id): void {
+            $child = mollieOnboarding(mollieMariaContext(false, $id), false);
+            mollieRecurringTransport($child);
+            $child->services['molliepayments']->evaluateRecurringCollections(new Box\Mod\Cron\Event\AfterAdminCronRunEvent());
+            expect($child->posts)->toBe(0);
+        };
+        mollieMariaWorkers([$worker, $worker, $cron]);
+        $check = mollieMariaContext(false, $id);
+        expect(file($posts))->toBe(["POST\n"])
+            ->and($check->db->fetchFirstColumn('SELECT payment_id FROM molliepayments_attempt WHERE invoice_id = ?', [$id]))->toBe(['tr_recurring'])
+            ->and(mollieFinancialSnapshot($check))->toBe($before);
+    } finally {
+        unlink($posts);
+    }
+});

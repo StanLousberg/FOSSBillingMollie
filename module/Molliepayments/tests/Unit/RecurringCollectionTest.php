@@ -189,11 +189,7 @@ test('native renewals infer only a unique gateway and Customer without binding t
             'saved_cards' => 1, 'external_customer_id' => 'fixture', 'default_payment_method' => 'fixture']);
     }
     if ($case === 'ambiguous_mapping') {
-        $row = $ctx->db->fetchAssociative('SELECT * FROM molliepayments_customer');
-        $row['id'] = bin2hex(random_bytes(16));
-        $row['idempotency_key'] = $row['id'];
-        $row['environment'] = 'live';
-        $ctx->db->insert('molliepayments_customer', $row);
+        mollieConflictingCollectionMapping($ctx);
     }
     $reason = $ctx->collection->batch()[$id] ?? null;
     expect($reason)->toBe(match ($case) {

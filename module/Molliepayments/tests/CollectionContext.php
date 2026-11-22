@@ -35,10 +35,12 @@ function mollieCollectionContext(object $ctx, bool $combined = false): object
     return $ctx;
 }
 
-function mollieNativeRenewal(object $ctx): object
+function mollieNativeRenewal(object $ctx, array $otherOrders = []): object
 {
     $ctx->di['period'] = $ctx->di->protect(static fn (string $code) => new FOSSBilling\Core\Period($code));
-    $ctx->order->setUnpaidInvoiceId(null)->setExpiresAt(new DateTimeImmutable('-1 day'));
+    foreach ([$ctx->order, ...$otherOrders] as $order) {
+        $order->setUnpaidInvoiceId(null)->setExpiresAt(new DateTimeImmutable('-1 day'));
+    }
     $ctx->em->flush();
     $ctx->services['system']->shouldReceive('getParamValue')->byDefault()->andReturn(null);
     $clients = Mockery::mock(Box\Mod\Client\Service::class);
@@ -49,7 +51,8 @@ function mollieNativeRenewal(object $ctx): object
     $tax->shouldReceive('getTaxRateForClient')->andReturn(0);
     $ctx->services['invoice/tax'] = $tax;
     $ctx->invoiceService->shouldReceive('getNextInvoiceNumber')->andReturn(100);
-    $invoice = $ctx->invoiceService->generateForOrder($ctx->order, applyPromo: false);
+    $invoice = $otherOrders ? $ctx->invoiceService->generateMergedInvoiceForOrders([$ctx->order, ...$otherOrders], applyPromo: false)
+        : $ctx->invoiceService->generateForOrder($ctx->order, applyPromo: false);
     $ctx->invoiceService->issueInvoice($invoice, ['defer_issue_event' => true]);
     expect($invoice->isIssued())->toBeTrue()->and($invoice->getGateway())->toBeNull();
 
@@ -78,4 +81,12 @@ function mollieCheckIssuedRenewalHold(object $ctx, string $name, string $value):
         $ctx->db->update('client_order_meta', ['value' => '0'], ['client_order_id' => $orderId, 'name' => $name]);
     }
     expect($ctx->collection->cronPage())->toBe([$id => 'provisionally_eligible'])->and($snapshot())->toBe($before);
+}
+
+function mollieConflictingCollectionMapping(object $ctx): void
+{
+    $row = $ctx->db->fetchAssociative('SELECT * FROM molliepayments_customer');
+    $row['id'] = $row['idempotency_key'] = bin2hex(random_bytes(16));
+    $row['environment'] = 'live';
+    $ctx->db->insert('molliepayments_customer', $row);
 }

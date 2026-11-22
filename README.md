@@ -47,4 +47,4 @@ Source code is licensed under [Apache-2.0](LICENSE). Mollie's original logo and 
 
 Pending mandate verification uses bounded native cron checks without new transactions or accounting changes. Readiness requires an explicit provider payment/mandate relation; expired pending records require manual review. See the [PR #18 final corrections and validation limits](docs/PR18_FINAL_FIXES.md); automatic collection remains disabled.
 
-The optional Phase 1 recurring preview evaluates renewal eligibility locally after native cron. Its collection policy starts disabled. See [the technical payment notes](docs/PAYMENTS.md#read-only-recurring-collection-eligibility-issue-10-phase-1) for cutoff, pause and exclusion rules.
+The optional Phase 1 recurring preview evaluates renewal eligibility locally after native cron. Its collection policy starts disabled. The Phase 2 recurring creation path is exercised with injected SDK responses and has no cron, API or UI entry point. See [the technical payment notes](docs/PAYMENTS.md#read-only-recurring-collection-eligibility-issue-10-phase-1) for cutoff, pause and exclusion rules.

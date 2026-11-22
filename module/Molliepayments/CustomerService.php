@@ -167,7 +167,9 @@ final class CustomerService
             throw new \Payment_Exception('A verified existing Customer mapping is required.', [], 409);
         }
         $this->assertSavedMapping($row);
-        $this->run((int) $row['client_id'], (int) $row['gateway_id'], false, true);
+        if ($this->run((int) $row['client_id'], (int) $row['gateway_id'], false, true) !== $row['customer_id']) {
+            throw new \Payment_Exception('Verified Customer identity changed.', [], 409);
+        }
         $lease = bin2hex(random_bytes(16));
         if (!$this->customers->acquire($mappingId, $lease)) {
             throw new Support\ProviderUnavailableException('Customer operation already in progress. Retry later.', [], 409);

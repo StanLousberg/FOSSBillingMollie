@@ -50,6 +50,8 @@ final class PaymentService
         }
         $attempt = $this->attempts->find($attemptId);
 
+        $this->assertCallbackSupported($attempt);
+
         return (int) $this->di['mod_service']('Invoice', 'Transaction')->createAndProcess([
             'invoice_id' => (int) $attempt['invoice_id'], 'gateway_id' => (int) $attempt['gateway_id'],
             'get' => ['invoice_id' => (int) $attempt['invoice_id'], 'attempt_id' => $attemptId, 'reconciliation_id' => bin2hex(random_bytes(16))],
@@ -790,16 +792,91 @@ final class PaymentService
                     'consent_accepted_at' => Support\Timestamps::now(), 'onboarding_status' => 'pending_payment'];
             }
 
-            return $this->attempts->reserve($consent + [
-                'id' => $id, 'invoice_id' => $invoice->getId(), 'active_invoice' => $invoice->getId(),
-                'gateway_id' => $gatewayId, 'client_id' => $invoice->getClientId(), 'payment_id' => null,
-                'environment' => $environment, 'amount' => $amount, 'currency' => $currency,
-                'status' => 'creating', 'idempotency_key' => $id,
-                'credential_fingerprint' => hash_hmac('sha256', $id, $key),
-                'request' => json_encode($payload, JSON_THROW_ON_ERROR),
-                'created_at' => Support\Timestamps::now(), 'updated_at' => Support\Timestamps::now(), 'lease_until' => null,
-            ]);
+            return $this->persistAttempt($invoice, $gatewayId, $environment, $key, $payload, $consent);
         });
+    }
+
+    private function persistAttempt(Invoice $invoice, int $gatewayId, string $environment, string $key, array $payload, array $fields): array
+    {
+        $id = $payload['metadata']['attempt_id'];
+
+        return $this->attempts->reserve($fields + [
+            'id' => $id, 'invoice_id' => $invoice->getId(), 'active_invoice' => $invoice->getId(),
+            'gateway_id' => $gatewayId, 'client_id' => $invoice->getClientId(), 'payment_id' => null,
+            'environment' => $environment, 'amount' => $payload['amount']['value'], 'currency' => $payload['amount']['currency'],
+            'status' => 'creating', 'idempotency_key' => $id, 'credential_fingerprint' => hash_hmac('sha256', $id, $key),
+            'request' => json_encode($payload, JSON_THROW_ON_ERROR),
+            'created_at' => Support\Timestamps::now(), 'updated_at' => Support\Timestamps::now(), 'lease_until' => null,
+        ]);
+    }
+
+    /** Internal review gate: no route, cron listener or recovery command invokes this method. */
+    public function createRecurring(int $invoiceId): string
+    {
+        if ($this->clientFactory === null || $this->attempts->connection->isTransactionActive()) {
+            throw new \Payment_Exception('Recurring creation requires an injected transport and a committed connection.', [], 409);
+        }
+        $invoice = $this->invoice($invoiceId);
+        $this->di['em']->refresh($invoice);
+        $eligibility = new RecurringCollectionService($this->di);
+        $expected = $eligibility->chargeContext($invoice);
+        $customers = new CustomerService($this->di, $this->clientFactory);
+
+        return $customers->withVerifiedMapping($expected['mapping_id'], function (array $mapping, MollieApiClient $client, string $lease) use ($invoice, $eligibility, $expected): string {
+            if ($mapping['customer_id'] !== $expected['customer_id'] || $mapping['profile_id'] !== $expected['profile_id']) {
+                throw new \Payment_Exception('Recurring Customer context changed.', [], 409);
+            }
+            $expected['method'] = (new MandateService($this->di, $this->clientFactory))->verifyForCollection($mapping, $client, $lease, $expected);
+            $id = bin2hex(random_bytes(16));
+            $attempt = $this->attempts->connection->transactional(function () use ($invoice, $eligibility, $expected, $mapping, $lease, $id): array {
+                $this->lockInvoice($invoice);
+                (new MandateSnapshotService($this->di, $this->clientFactory))->fence($mapping, $lease);
+                if ($eligibility->chargeContext($invoice) !== $expected) {
+                    throw new \Payment_Exception('Recurring collection context changed during verification.', [], 409);
+                }
+                [$gateway, $environment, $key] = $this->gateway($expected['gateway_id']);
+                $adapter = $this->di['mod_service']('Invoice', 'PayGateway')->getPaymentAdapter($gateway, $invoice);
+                $payload = ['description' => 'Renewal invoice #' . $invoice->getId(),
+                    'amount' => ['currency' => $expected['currency'], 'value' => $expected['amount']],
+                    'sequenceType' => 'recurring', 'redirectUrl' => null, 'customerId' => $mapping['customer_id'], 'mandateId' => $expected['mandate_id'],
+                    'webhookUrl' => $this->trustedHostUrl((string) $adapter->getParam('notify_url')) . '&attempt_id=' . $id,
+                    'metadata' => ['attempt_id' => $id, 'invoice_id' => (string) $invoice->getId(), 'gateway_id' => (string) $gateway->getId(),
+                        'client_id' => (string) $invoice->getClientId(), 'environment' => $environment,
+                        'customer_mapping' => $mapping['id'], 'profile_id' => $mapping['profile_id'],
+                        'first_attempt_id' => $expected['first_attempt_id'], 'first_payment_id' => $expected['first_payment_id']]];
+                $attempt = $this->persistAttempt($invoice, $expected['gateway_id'], $environment, $key, $payload, ['mandate_id' => $expected['mandate_id']]);
+                if ($attempt['id'] !== $id || !$this->attempts->acquire($id, $lease)) {
+                    throw new \Payment_Exception('Another payment already owns this invoice.', [], 409);
+                }
+
+                return $attempt;
+            });
+            try {
+                (new MandateSnapshotService($this->di, $this->clientFactory))->fence($mapping, $lease);
+                [, , $key] = $this->gateway($expected['gateway_id']);
+                if (Support\Timestamps::expired($attempt['created_at'], 2700) || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
+                    throw new \UnexpectedValueException();
+                }
+                $payment = $this->createPayment($attempt, $key);
+                $status = $this->verifiedPaymentStatus($attempt, $payment, recurringCreation: true);
+                // All outcomes retain the active slot until recurring reconciliation is implemented.
+                $this->attempts->update($id, ['payment_id' => $payment->id, 'status' => $status]);
+
+                return $payment->id;
+            } catch (\Throwable) {
+                $this->attempts->update($id, ['error' => 'creation_requires_reconciliation']);
+                throw new \Payment_Exception('Recurring payment creation requires reconciliation.', [], 409);
+            } finally {
+                $this->attempts->release($id, $lease);
+            }
+        });
+    }
+
+    private function assertCallbackSupported(array $attempt): void
+    {
+        if (json_decode($attempt['request'], true, flags: JSON_THROW_ON_ERROR)['sequenceType'] === 'recurring') {
+            throw new \Payment_Exception('Recurring settlement is disabled.', [], 409);
+        }
     }
 
     /** The host has already acquired this transaction's processing claim. */
@@ -812,6 +889,7 @@ final class PaymentService
             throw new \Payment_Exception('Invalid Mollie payment callback.', [], 400);
         }
         $attempt = $this->attempts->find($attemptId);
+        $this->assertCallbackSupported($attempt);
         $this->assertNoLegacyCredit($attempt);
         [, $environment, $key] = $this->gateway($gatewayId);
         $tx = $this->di['em']->getRepository(Transaction::class)->find($transactionId);
@@ -992,6 +1070,11 @@ final class PaymentService
     /** Shared authenticated payment checks for settlement and mandate recovery. */
     public function validatePayment(array $attempt, Payment $payment): string
     {
+        return $this->verifiedPaymentStatus($attempt, $payment);
+    }
+
+    private function verifiedPaymentStatus(array $attempt, Payment $payment, bool $recurringCreation = false): string
+    {
         $payload = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
         $first = ($payload['sequenceType'] ?? null) === 'first';
         if ($first && in_array($attempt['consent_version'], ['order-collection-v2', 'order-collection-v3', self::CONSENT_VERSION], true)) {
@@ -1008,10 +1091,16 @@ final class PaymentService
             || $metadata !== $expectedMetadata)) {
             throw new \Payment_Exception('Mollie first-payment authorization verification failed.', [], 409);
         }
+        if (($payload['sequenceType'] === 'recurring') !== $recurringCreation
+            || ($recurringCreation && ($payment->resource !== 'payment' || $payment->customerId !== $payload['customerId']
+                || $payment->mandateId !== $payload['mandateId'] || $payment->profileId !== $expectedMetadata['profile_id']
+                || $metadata !== $expectedMetadata))) {
+            throw new \Payment_Exception('Recurring payment identity or processing path mismatch.', [], 409);
+        }
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
         if (!preg_match('/^tr_[A-Za-z0-9]{1,60}$/D', $payment->id)
             || ($attempt['payment_id'] !== null && $attempt['payment_id'] !== $payment->id)
-            || $payment->mode !== $attempt['environment'] || $sequence !== ($first ? 'first' : 'oneoff')
+            || $payment->mode !== $attempt['environment'] || $sequence !== ($recurringCreation ? 'recurring' : ($first ? 'first' : 'oneoff'))
             || $payment->amount->currency !== $attempt['currency']
             || Amount::minor($payment->amount->value) !== Amount::minor($attempt['amount'])
             || ($metadata['attempt_id'] ?? null) !== $attempt['id']
@@ -1048,12 +1137,15 @@ final class PaymentService
 
         return $this->provider(function () use ($attempt, $payload, $key): Payment {
             $client = $this->client($key);
+            if ($payload['sequenceType'] === 'recurring') {
+                $client->setRetryStrategy(new \Mollie\Api\Http\LinearRetryStrategy(maxRetries: 0));
+            }
             $client->setIdempotencyKey($attempt['idempotency_key']);
 
             return $client->send(new CreatePaymentRequest(
                 description: $payload['description'], amount: new Money($payload['amount']['currency'], $payload['amount']['value']),
                 redirectUrl: $payload['redirectUrl'], webhookUrl: $payload['webhookUrl'],
-                metadata: $payload['metadata'], sequenceType: $payload['sequenceType'], customerId: $payload['customerId'] ?? null,
+                metadata: $payload['metadata'], sequenceType: $payload['sequenceType'], customerId: $payload['customerId'] ?? null, mandateId: $payload['mandateId'] ?? null,
             ));
         });
     }

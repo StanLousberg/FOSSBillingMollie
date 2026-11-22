@@ -172,6 +172,52 @@ final class MandateService
         }
     }
 
+    /** Called with the verified Customer lease held, outside a database transaction. */
+    public function verifyForCollection(array $mapping, \Mollie\Api\MollieApiClient $client, string $lease, array $context): string
+    {
+        $id = $context['mandate_id'];
+        $customer = $mapping['customer_id'];
+        $snapshots = new MandateSnapshotService($this->di, $this->clientFactory);
+        $snapshots->fence($mapping, $lease);
+        try {
+            $mandate = $client->send(new GetMandateRequest($customer, $id));
+            $method = $mandate->method;
+            if (!in_array($method, ['creditcard', 'directdebit', 'paypal'], true)
+                || ($context['method'] !== null && $context['method'] !== $method)
+                || ($method === 'directdebit' && $context['currency'] !== 'EUR')) {
+                throw new \UnexpectedValueException();
+            }
+            $this->assertMandate($mandate, $customer, $mapping['environment'], $method);
+            if ($mandate->id !== $id || !$mandate->isValid()) {
+                if ($mandate->id === $id) {
+                    $snapshots->snapshot($mapping, $client, $lease, $id, null, $mandate);
+                }
+                throw new \UnexpectedValueException();
+            }
+            if (!isset($mandate->scopes)) {
+                $page = $client->send(new GetPaginatedMandateRequest($customer, from: $id, limit: 1, scopes: ['customer-not-present']));
+                if (count($page) !== 1 || $page[0]->id !== $id || !$page[0]->isValid()) {
+                    throw new \UnexpectedValueException();
+                }
+                $mandate = $page[0];
+                $this->assertMandate($mandate, $customer, $mapping['environment'], $method);
+            }
+            $snapshot = $snapshots->snapshot($mapping, $client, $lease, $id, null, $mandate, true);
+            if ($snapshot['revocation'] !== null) {
+                throw new \UnexpectedValueException();
+            }
+
+            return $method;
+        } catch (\Throwable $error) {
+            if (!isset($mandate) && $error instanceof ApiException && in_array($error->getStatusCode(), [404, 410], true)) {
+                $snapshots->missing($mapping, $lease, $id, null);
+            } else {
+                $snapshots->failedCheck($mapping, $lease, $id, null);
+            }
+            throw new \Payment_Exception('Recurring mandate verification failed.', [], 409);
+        }
+    }
+
     private function assertMandate(Mandate $mandate, string $customer, string $environment, string $method): void
     {
         $link = $mandate->_links->customer->href ?? null;
