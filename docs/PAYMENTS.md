@@ -264,4 +264,17 @@ The only callers of `PaymentService::createRecurring()` are automated tests with
 
 The creator authenticates the original merchant profile, Customer and explicitly associated mandate under the Customer operation lease. When the mandate response omits scopes, a Customer-specific list filtered by `customer-not-present` must return the same valid mandate. After the provider reads complete, the creator takes Core’s invoice lock, rechecks eligibility and commits a unique active attempt with the native amount, currency, original proof identifiers, exact request and credential-bound idempotency identity. A NULL gateway stays NULL. The committed attempt owns the invoice before the single provider POST starts.
 
-A verified response records its payment ID and status. Every outcome retains the reservation. A timeout, conflicting identity or changed credential requires reconciliation. SDK POST retries are disabled. Recurring callbacks and CLI settlement are gated pending Phase 3. No production recurring payment or settlement has been exercised. [Mollie recurring payments](https://docs.mollie.com/docs/recurring-payments) · [Create payment](https://docs.mollie.com/reference/create-payment) · [Get mandate](https://docs.mollie.com/reference/get-mandate)
+A verified response records its payment ID and status. The creation response retains the reservation. A timeout, conflicting identity or changed credential requires reconciliation. SDK POST retries are disabled. No production recurring payment or settlement has been exercised. [Mollie recurring payments](https://docs.mollie.com/docs/recurring-payments) · [Create payment](https://docs.mollie.com/reference/create-payment) · [Get mandate](https://docs.mollie.com/reference/get-mandate)
+
+## Recurring reconciliation (issue #10, Phase 3)
+
+Callbacks and explicit CLI reconciliation fetch the payment by ID using the bound credential. Both enter Core’s claimed transaction path. The adapter compares the GET with the stored request, original v4 consent and settled first-payment receipt. A later pause or mandate revocation affects future debits. It does not invalidate money already received.
+
+| Authenticated observation | Native outcome |
+| --- | --- |
+| Open, pending or authorized | Keep the active attempt. A received transaction with gateway status `processing` lets Core suppress another collection while the debit clears. |
+| Paid with a paid timestamp | Lock invoice and attempt, post the credit and invoice debit once, and record the successful native transaction. Dispatch the payment event after commit. Core executes pending renewal tasks. |
+| Failed, canceled or expired | Record a zero-value processed delivery and release the active checkout slot. The recurring attempt history blocks another recurring POST for this invoice. |
+| Outage, identity conflict or ambiguous result | Preserve the attempt. A verified paid receipt for an independently paid, canceled, replaced or otherwise unpayable invoice requires manual reconciliation. |
+
+A late creation response cannot overwrite a callback. Duplicate deliveries retain their transaction history. Cron remains preview-only even when both cutoffs are set. There is no scheduled recurring creation or retry path.

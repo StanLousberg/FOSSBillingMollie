@@ -98,7 +98,7 @@ test('explicit invalidation or deletion removes readiness and never selects a re
     if ($case === 'invalid') {
         $ctx->mandateStatus = 'invalid';
     } else {
-        $ctx->responses[GetMandateRequest::class] = new MockResponse(['status' => 404, 'title' => 'Not found'], 404);
+        $ctx->responses[GetMandateRequest::class] = MockResponse::error(404, 'Missing', 'Fixture mandate');
     }
     expect($ctx->payments->reverifyOnboarding($ctx->invoice->getId())['status'])->toBe('mandate_invalid')
         ->and(mollieAttempt($ctx)['mandate_verified_at'])->toBeNull()->and(mollieAttempt($ctx)['mandate_status'])->toBe('invalid')

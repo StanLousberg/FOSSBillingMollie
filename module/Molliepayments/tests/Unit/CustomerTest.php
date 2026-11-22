@@ -45,7 +45,7 @@ test('customer creation retries preserve exact payload and idempotency after los
 
 test('customer provider errors retain a recoverable identity and sanitize errors', function (int $status): void {
     $ctx = mollieCustomers(molliePaymentContext());
-    $ctx->customerResponses[CreateCustomerRequest::class] = new MockResponse(['detail' => 'secret test_key personal data'], $status);
+    $ctx->customerResponses[CreateCustomerRequest::class] = MockResponse::error($status, 'Fixture error', 'secret test_key personal data');
     try {
         mollieResolveCustomer($ctx);
         test()->fail('Expected provider error');
@@ -71,7 +71,7 @@ test('customer unresolved creation cannot replay after the conservative idempote
 test('customer missing at provider blocks cached reuse and never creates a replacement', function (): void {
     $ctx = mollieCustomers(molliePaymentContext());
     mollieResolveCustomer($ctx);
-    $ctx->customerResponses[GetCustomerRequest::class] = new MockResponse([], 404);
+    $ctx->customerResponses[GetCustomerRequest::class] = MockResponse::error(404, 'Missing', 'Fixture customer');
     expect(fn () => mollieResolveCustomer($ctx, false, true))->toThrow(Payment_Exception::class)
         ->and(mollieCustomerRow($ctx)['status'])->toBe('blocked');
     expect(fn () => mollieResolveCustomer($ctx))->toThrow(Payment_Exception::class)

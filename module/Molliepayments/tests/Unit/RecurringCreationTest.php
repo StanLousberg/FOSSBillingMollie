@@ -28,7 +28,6 @@ test('internal recurring creation uses native renewal total, one committed ident
         ->and($attempt['consent_accepted_at'])->toBeNull()->and($attempt['onboarding_status'])->toBeNull()
         ->and($attempt['status'])->toBe('pending')->and($attempt['active_invoice'])->toEqual($id)
         ->and(fn () => $ctx->payments->createRecurring($id))->toThrow(Payment_Exception::class)
-        ->and(fn () => $ctx->payments->reconcile($attempt['id'], 'tr_recurring'))->toThrow(Payment_Exception::class, 'disabled')
         ->and($ctx->posts)->toBe(1)->and(mollieFinancialSnapshot($ctx))->toBe($before);
 })->with([false, true]);
 
@@ -57,7 +56,7 @@ test('charge eligibility and live mandate errors cannot reserve or post', functi
         'cancel_during_get' => $ctx->responses[GetPaginatedMandateRequest::class] = function ($request) use ($ctx) {
             $ctx->db->insert('client_order_cancel_request', ['client_order_id' => $ctx->order->getId(), 'status' => 'pending']);
 
-            return MockResponse::ok(['count' => 1, '_embedded' => ['mandates' => [mollieMandate($ctx)]]]);
+            return MockResponse::ok(['count' => 1, '_embedded' => ['mandates' => [mollieMandate($ctx)]], '_links' => ['self' => ['href' => (string) $request->createPsrRequest()->getUri()]]]);
         },
     };
     $ctx->em->flush();

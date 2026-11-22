@@ -952,7 +952,7 @@ test('MariaDB competing recurring creators and cron make one POST against a comm
             try {
                 $child->payments->createRecurring($id);
             } catch (Payment_Exception $error) {
-                if (!str_contains($error->getMessage(), 'in progress') && !str_contains($error->getMessage(), 'competing_payment')) {
+                if (!str_contains($error->getMessage(), 'in progress') && !str_contains($error->getMessage(), 'competing_payment') && !str_contains($error->getMessage(), 'already attempted')) {
                     throw $error;
                 }
             }
@@ -971,4 +971,28 @@ test('MariaDB competing recurring creators and cron make one POST against a comm
     } finally {
         unlink($posts);
     }
+});
+
+test('MariaDB parallel recurring reconciliation workers settle one combined native renewal once', function (): void {
+    require_once dirname(__DIR__) . '/RecurringCreationContext.php';
+    $ctx = mollieRecurringFixture(mollieMariaContext(), true);
+    $id = $ctx->invoice->getId();
+    $ctx->payments->createRecurring($id);
+    $attempt = mollieAttempt($ctx);
+    $ledger = count(mollieFinancialSnapshot($ctx)['ledger']);
+    $ctx->db->close();
+    $job = static function () use ($id, $attempt): void {
+        $child = mollieOnboarding(mollieMariaContext(false, $id), false);
+        $child->status = 'paid';
+        $child->paymentId = 'tr_recurring';
+        $child->mandateId = $child->payload['mandateId'];
+        $child->payments->reconcile($attempt['id'], $child->paymentId);
+    };
+    mollieMariaWorkers([$job, $job]);
+    $check = mollieMariaContext(false, $id);
+    $table = $check->db->quoteSingleIdentifier('transaction');
+    expect($check->invoice->getStatus())->toBe('paid')
+        ->and(count(mollieFinancialSnapshot($check)['ledger']))->toBe($ledger + 2)
+        ->and($check->db->fetchFirstColumn("SELECT txn_status FROM $table WHERE invoice_id = ? ORDER BY id", [$id]))->toEqualCanonicalizing(['paid', 'duplicate'])
+        ->and(mollieAttempt($check)['settled_transaction_id'])->not->toBeNull();
 });

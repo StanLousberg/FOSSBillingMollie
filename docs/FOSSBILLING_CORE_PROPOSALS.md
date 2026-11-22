@@ -78,3 +78,9 @@ Historical Mollie consent is provider-specific immutable evidence, while native 
 See [Admin mandate management](ADMIN_MANDATES.md) for post-settlement registration, targeted verification, revocation reconciliation and customer consent requirements.
 
 The Phase 1 recurring preview uses the native post-cron event, pending payment and saved-method charge queries, invoice deletion holds, subscription checks and balance repository. MolliePayments owns only its provider consent and snapshot checks and collection policy. No Core scheduler or accounting change is required.
+
+### Cross-gateway reservation before a recurring POST
+
+Installed Core’s `ServiceSavedCards::chargeUnderLock()` serializes Stripe/PayPal workers with the `fb:card-charge:<invoice id>` named lock. It checks `PendingPayments` and `GatewayChargeAttempts` before contacting a provider. Neither query can see the module’s committed `active_invoice`. A native clearing transaction protects the invoice after an authenticated pending callback. The gap from reservation through POST and a lost or delayed first callback remains. A short-lived invoice row lock cannot protect that interval.
+
+Before enabling scheduled charges, Core needs a supported shared durable reservation and owner-fenced recovery contract for external adapters. The current saved-card worker accepts only its built-in adapters, and `GatewayChargeAttempts::begin()` requires a committed connection outside the module’s reservation transaction. The module therefore keeps scheduled charging disconnected and sends verified receipts with a competing native charge to manual reconciliation.

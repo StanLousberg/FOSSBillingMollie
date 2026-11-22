@@ -171,6 +171,7 @@ function molliePaymentContext(string $environment = 'test', ?string $databasePat
     $ctx->status = 'open';
     $ctx->mutatePayment = null;
     $ctx->requests = [];
+    $ctx->customerRequests = [];
     $ctx->responses = [
         CreatePaymentRequest::class => function (PendingRequest $pending) use ($ctx) {
             $request = $pending->createPsrRequest();
@@ -206,7 +207,7 @@ function mollieProviderPayment(object $ctx): array
         'expiresAt' => date(DATE_ATOM, time() + 900),
         '_links' => ['checkout' => ['href' => 'https://www.mollie.com/checkout/disposable123'],
             'self' => ['href' => 'https://api.mollie.com/v2/payments/tr_disposable123']]];
-    if (($ctx->payload['sequenceType'] ?? null) === 'first') {
+    if (in_array($ctx->payload['sequenceType'] ?? null, ['first', 'recurring'], true)) {
         $result += ['customerId' => $ctx->payload['customerId'], 'profileId' => $ctx->profileId ?? 'pfl_disposable',
             'method' => 'ideal', 'mandateId' => $ctx->mandateId ?? null];
     }

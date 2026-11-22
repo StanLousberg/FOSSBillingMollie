@@ -16,6 +16,8 @@ function mollieRecurringFixture(object $ctx, bool $combined = false): object
     $orders = $ctx->em->getRepository(Box\Mod\Order\Entity\Order::class)->findBy([], ['id' => 'ASC']);
     $ctx->invoice = mollieNativeRenewal($ctx, array_slice($orders, 1));
     $ctx->db->update('molliepayments_collection_policy', ['charge_activation_at' => Timestamps::now(-500)], ['client_id' => 0]);
+    $ctx->services['client'] = $ctx->clientService;
+    $ctx->paymentId = 'tr_recurring';
     mollieRecurringTransport($ctx);
 
     return $ctx;
@@ -36,7 +38,7 @@ function mollieRecurringTransport(object $ctx): void
         parse_str($request->getUri()->getQuery(), $query);
         expect($query)->toBe(['from' => $ctx->mandateId, 'limit' => '1', 'scopes' => ['customer-not-present']]);
 
-        return MockResponse::ok(['count' => (int) $ctx->mandateScope, '_embedded' => ['mandates' => $ctx->mandateScope ? [mollieMandate($ctx)] : []]]);
+        return MockResponse::ok(['_links' => ['self' => ['href' => (string) $request->getUri()]], 'count' => (int) $ctx->mandateScope, '_embedded' => ['mandates' => $ctx->mandateScope ? [mollieMandate($ctx)] : []]]);
     };
     $ctx->responses[CreatePaymentRequest::class] = static function ($pending) use ($ctx) {
         ++$ctx->posts;

@@ -50,8 +50,6 @@ final class PaymentService
         }
         $attempt = $this->attempts->find($attemptId);
 
-        $this->assertCallbackSupported($attempt);
-
         return (int) $this->di['mod_service']('Invoice', 'Transaction')->createAndProcess([
             'invoice_id' => (int) $attempt['invoice_id'], 'gateway_id' => (int) $attempt['gateway_id'],
             'get' => ['invoice_id' => (int) $attempt['invoice_id'], 'attempt_id' => $attemptId, 'reconciliation_id' => bin2hex(random_bytes(16))],
@@ -858,25 +856,16 @@ final class PaymentService
                     throw new \UnexpectedValueException();
                 }
                 $payment = $this->createPayment($attempt, $key);
-                $status = $this->verifiedPaymentStatus($attempt, $payment, recurringCreation: true);
-                // All outcomes retain the active slot until recurring reconciliation is implemented.
-                $this->attempts->update($id, ['payment_id' => $payment->id, 'status' => $status]);
+                $this->synchronize($attempt, $payment, creationLease: $lease);
 
                 return $payment->id;
             } catch (\Throwable) {
-                $this->attempts->update($id, ['error' => 'creation_requires_reconciliation']);
+                $this->attempts->connection->executeStatement('UPDATE molliepayments_attempt SET error = ? WHERE id = ? AND lease = ? AND payment_id IS NULL', ['creation_requires_reconciliation', $id, $lease]);
                 throw new \Payment_Exception('Recurring payment creation requires reconciliation.', [], 409);
             } finally {
                 $this->attempts->release($id, $lease);
             }
         });
-    }
-
-    private function assertCallbackSupported(array $attempt): void
-    {
-        if (json_decode($attempt['request'], true, flags: JSON_THROW_ON_ERROR)['sequenceType'] === 'recurring') {
-            throw new \Payment_Exception('Recurring settlement is disabled.', [], 409);
-        }
     }
 
     /** The host has already acquired this transaction's processing claim. */
@@ -889,7 +878,6 @@ final class PaymentService
             throw new \Payment_Exception('Invalid Mollie payment callback.', [], 400);
         }
         $attempt = $this->attempts->find($attemptId);
-        $this->assertCallbackSupported($attempt);
         $this->assertNoLegacyCredit($attempt);
         [, $environment, $key] = $this->gateway($gatewayId);
         $tx = $this->di['em']->getRepository(Transaction::class)->find($transactionId);
@@ -915,19 +903,28 @@ final class PaymentService
         if ($tx->getStatus() !== Transaction::STATUS_PROCESSING) {
             throw new \Payment_Exception('Transaction processing claim is required.', [], 409);
         }
-        if ($attempt['consent_version'] !== null && !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))) {
-            throw new \Payment_Exception('Onboarding credential context changed. Operator reconciliation required.', [], 409);
+        if (($attempt['consent_version'] !== null || $this->isRecurring($attempt)) && !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))) {
+            throw new \Payment_Exception('Payment credential context changed. Operator reconciliation required.', [], 409);
         }
         $payment = $this->fetchPayment($paymentId, $key);
+        if ($payment->id !== $paymentId) {
+            throw new \Payment_Exception('Mollie payment verification failed: unexpected payment ID.', [], 409);
+        }
         $attempt = $this->synchronize($attempt, $payment);
         if ($attempt['status'] !== 'paid') {
             $this->attempts->connection->transactional(function () use ($tx, $attempt): void {
                 [$invoice, $current] = $this->lockInvoiceAttempt($attempt);
                 $this->associateTransaction($tx, $invoice, $current);
-                if ($tx->getStatus() !== Transaction::STATUS_PROCESSED && $current['status'] !== 'paid') {
+                if ($current['status'] === 'paid') {
+                    if ($current['settled_transaction_id'] === null) {
+                        throw new \Payment_Exception('Payment changed during callback. Reconcile the paid observation.', [], 409);
+                    }
+                    $tx->setTxnId($current['payment_id'])->setTxnStatus('duplicate')->setStatus(Transaction::STATUS_PROCESSED)->setAmount('0.00');
+                    $this->di['em']->flush();
+                } else {
                     $terminal = in_array($current['status'], self::TERMINAL_STATUSES, true);
                     $tx->setTxnId($current['payment_id']);
-                    $tx->setTxnStatus($current['status']);
+                    $tx->setTxnStatus(!$terminal && $this->isRecurring($current) ? 'processing' : $current['status']);
                     $tx->setCurrency($current['currency']);
                     $tx->setStatus($terminal ? Transaction::STATUS_PROCESSED : Transaction::STATUS_RECEIVED);
                     $tx->setAmount($terminal ? '0.00' : null);
@@ -938,21 +935,32 @@ final class PaymentService
                     $this->di['em']->flush();
                 }
             });
+            if ($this->isRecurring($attempt) && in_array($attempt['status'], self::TERMINAL_STATUSES, true)) {
+                $this->clearPendingMarkers($attempt, $attempt['status']);
+            }
 
             return;
         }
 
+        if ($this->isRecurring($attempt) && $this->status($payment) !== 'paid' && $attempt['settled_transaction_id'] === null) {
+            throw new \Payment_Exception('Recurring payment observations conflict. Reconciliation required.', [], 409);
+        }
         try {
             $paidNow = $this->settle($attempt, $tx);
         } catch (\Throwable) {
-            $this->attempts->update($attempt['id'], ['error' => 'settlement_requires_reconciliation']);
+            $this->attempts->connection->executeStatement('UPDATE molliepayments_attempt SET error = ? WHERE id = ? AND settled_transaction_id IS NULL', ['settlement_requires_reconciliation', $attempt['id']]);
             throw new \Payment_Exception('Verified Mollie payment needs reconciliation. Inspect its saved attempt and transaction before retrying settlement.', [], 409);
         }
         if ($paidNow) {
             // Financial writes committed first. The host cron executes pending item tasks.
             $this->di['event_dispatcher']->dispatch(new AfterAdminInvoicePaymentReceivedEvent((int) $attempt['invoice_id']));
         }
-        (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
+        if ($this->isRecurring($attempt)) {
+            $this->clearPendingMarkers($attempt, 'paid');
+        }
+        if ($attempt['consent_version'] !== null) {
+            (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
+        }
     }
 
     /** Caller holds invoice then attempt locks; attach only after authenticated payment verification. */
@@ -999,6 +1007,21 @@ final class PaymentService
                 throw new \Payment_Exception('Transaction processing claim is required.');
             }
             $this->assertPayable($invoice);
+            if ($this->isRecurring($attempt)) {
+                $db = $this->attempts->connection;
+                $table = $db->quoteSingleIdentifier('transaction');
+                if (($invoice->getGateway() !== null && $invoice->getGateway()->getId() !== (int) $attempt['gateway_id'])
+                    || $invoice->getPaidAt() !== null || $this->invoiceService()->invoiceHasDeletionHold($invoice)
+                    || $db->fetchOne('SELECT 1 FROM invoice_credit WHERE invoice_id = ?', [$invoice->getId()])
+                    || $db->fetchOne('SELECT 1 FROM molliepayments_attempt WHERE active_invoice = ? AND id <> ?', [$invoice->getId(), $attempt['id']])
+                    || \Box\Mod\Invoice\GatewayChargeAttempts::pending($db, (int) $invoice->getId()) !== null
+                    || $db->fetchOne("SELECT 1 FROM $table WHERE invoice_id = ? AND txn_status = 'processing' AND status IN ('received','processing','error') AND (gateway_id IS NULL OR gateway_id <> ? OR txn_id IS NULL OR txn_id <> ?)", [$invoice->getId(), $attempt['gateway_id'], $attempt['payment_id']])) {
+                    throw new \Payment_Exception('Recurring invoice has a competing payment or settlement hold.', [], 409);
+                }
+                foreach ($this->invoiceService()->getInvoiceItemRepository()->findByInvoiceId((int) $invoice->getId()) as $item) {
+                    $this->di['em']->refresh($item);
+                }
+            }
             $this->assertInvoiceMatches($invoice, $attempt);
             if ($attempt['consent_version'] === self::CONSENT_VERSION) {
                 $this->assertAuthorization($attempt);
@@ -1024,6 +1047,9 @@ final class PaymentService
                 ['type' => 'invoice', 'rel_id' => $invoice->getId()],
             );
             $this->invoiceService()->markAsPaid($invoice, false, false, true);
+            if ($invoice->getStatus() !== Invoice::STATUS_PAID) {
+                throw new \Payment_Exception('Native invoice settlement was held.', [], 409);
+            }
             $tx->setTxnId($attempt['payment_id']);
             $tx->setTxnStatus('paid');
             $tx->setType(\Payment_Transaction::TXTYPE_PAYMENT);
@@ -1039,28 +1065,53 @@ final class PaymentService
         });
     }
 
-    private function synchronize(array $attempt, Payment $payment): array
+    private function synchronize(array $attempt, Payment $payment, ?string $creationLease = null): array
     {
         $this->validatePayment($attempt, $payment);
 
-        return $this->attempts->connection->transactional(function () use ($attempt, $payment): array {
-            [, $current] = $this->lockInvoiceAttempt($attempt);
+        return $this->attempts->connection->transactional(function () use ($attempt, $payment, $creationLease): array {
+            [$invoice, $current] = $this->lockInvoiceAttempt($attempt);
+            if ($this->isRecurring($current) && ((int) $invoice->getClientId() !== (int) $current['client_id'] || $invoice->getCurrency() !== $current['currency'])) {
+                throw new \Payment_Exception('Recurring invoice identity changed. Reconciliation required.', [], 409);
+            }
             $status = $this->validatePayment($current, $payment);
+            if ($creationLease !== null) {
+                if ($current['lease'] !== $creationLease) {
+                    throw new \Payment_Exception('Recurring payment creation lease changed.', [], 409);
+                }
+                if ($current['payment_id'] === null) {
+                    $this->attempts->update($attempt['id'], ['payment_id' => $payment->id, 'status' => $status]);
+                }
+
+                return $this->attempts->find($attempt['id']);
+            }
             // A delayed pre-payment GET must never overwrite a verified paid state.
             if ($current['status'] === 'paid' && $status !== 'paid') {
                 return $current;
             }
-            // Terminal records stay immutable unless actual money arrived later.
-            if (in_array($current['status'], self::TERMINAL_STATUSES, true) && $status !== 'paid') {
+            if ($this->isRecurring($current) && (($status === 'open' && $current['status'] === 'pending')
+                || (in_array($status, ['open', 'pending'], true) && $current['status'] === 'authorized'))) {
                 return $current;
             }
-            $changes = ['payment_id' => $payment->id, 'status' => $status, 'error' => null];
+            // Terminal records stay immutable unless actual money arrived later.
+            if (in_array($current['status'], self::TERMINAL_STATUSES, true) && $status !== 'paid' && $current['status'] !== $status) {
+                if ($this->isRecurring($current)) {
+                    throw new \Payment_Exception('Recurring terminal payment observations conflict.', [], 409);
+                }
+
+                return $current;
+            }
+            $changes = ['payment_id' => $payment->id, 'status' => $status];
+            if ($current['error'] !== 'settlement_requires_reconciliation') {
+                $changes['error'] = null;
+            }
             if (in_array($status, self::TERMINAL_STATUSES, true)) {
                 $changes['active_invoice'] = null;
                 if ($current['consent_version'] !== null) {
                     $changes['onboarding_status'] = 'payment_failed';
                 }
             }
+
             $this->attempts->update($attempt['id'], $changes);
 
             return $this->attempts->find($attempt['id']);
@@ -1069,11 +1120,6 @@ final class PaymentService
 
     /** Shared authenticated payment checks for settlement and mandate recovery. */
     public function validatePayment(array $attempt, Payment $payment): string
-    {
-        return $this->verifiedPaymentStatus($attempt, $payment);
-    }
-
-    private function verifiedPaymentStatus(array $attempt, Payment $payment, bool $recurringCreation = false): string
     {
         $payload = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
         $first = ($payload['sequenceType'] ?? null) === 'first';
@@ -1091,16 +1137,22 @@ final class PaymentService
             || $metadata !== $expectedMetadata)) {
             throw new \Payment_Exception('Mollie first-payment authorization verification failed.', [], 409);
         }
-        if (($payload['sequenceType'] === 'recurring') !== $recurringCreation
-            || ($recurringCreation && ($payment->resource !== 'payment' || $payment->customerId !== $payload['customerId']
+        $recurring = $payload['sequenceType'] === 'recurring';
+        if ($recurring !== ($attempt['mandate_id'] !== null && $attempt['consent_version'] === null)) {
+            throw new \Payment_Exception('Recurring attempt identity mismatch.', [], 409);
+        }
+        if ($recurring) {
+            $this->assertRecurringProof($attempt, $payload);
+        }
+        if ($recurring && ($payment->resource !== 'payment' || $payment->customerId !== $payload['customerId']
                 || $payment->mandateId !== $payload['mandateId'] || $payment->profileId !== $expectedMetadata['profile_id']
-                || $metadata !== $expectedMetadata))) {
+                || $metadata !== $expectedMetadata)) {
             throw new \Payment_Exception('Recurring payment identity or processing path mismatch.', [], 409);
         }
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
         if (!preg_match('/^tr_[A-Za-z0-9]{1,60}$/D', $payment->id)
             || ($attempt['payment_id'] !== null && $attempt['payment_id'] !== $payment->id)
-            || $payment->mode !== $attempt['environment'] || $sequence !== ($recurringCreation ? 'recurring' : ($first ? 'first' : 'oneoff'))
+            || $payment->mode !== $attempt['environment'] || $sequence !== ($recurring ? 'recurring' : ($first ? 'first' : 'oneoff'))
             || $payment->amount->currency !== $attempt['currency']
             || Amount::minor($payment->amount->value) !== Amount::minor($attempt['amount'])
             || ($metadata['attempt_id'] ?? null) !== $attempt['id']
@@ -1111,14 +1163,60 @@ final class PaymentService
             throw new \Payment_Exception('Mollie payment verification failed. Reconcile the saved attempt.', [], 409);
         }
         $status = $this->status($payment);
-        if ($status === 'paid' && !$payment->isPaid()) {
+        if (($status === 'paid' && !$payment->isPaid()) || ($recurring && $payment->isPaid() && $status !== 'paid')) {
             throw new \Payment_Exception('Mollie payment has no confirmed paid timestamp.', [], 409);
+        }
+        if ($recurring && $status === 'paid' && (!is_string($payment->paidAt) || strtotime($payment->paidAt) === false)) {
+            throw new \Payment_Exception('Invalid recurring payment timestamp.', [], 409);
         }
         if ($payment->hasRefunds() || $payment->hasChargebacks()) {
             throw new \Payment_Exception('Refunded or charged-back Mollie payments require manual reconciliation.', [], 409);
         }
 
         return $status;
+    }
+
+    private function assertRecurringProof(array $attempt, array $payload): void
+    {
+        $expectedMetadata = $payload['metadata'];
+        $firstAttempt = $this->attempts->find($expectedMetadata['first_attempt_id']);
+        $this->assertAuthorization($firstAttempt);
+        $this->assertSettledTransaction($firstAttempt);
+        $original = json_decode($firstAttempt['request'], true, flags: JSON_THROW_ON_ERROR);
+        [, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+        if ($firstAttempt['consent_version'] !== self::CONSENT_VERSION || $firstAttempt['status'] !== 'paid'
+            || $firstAttempt['payment_id'] !== $expectedMetadata['first_payment_id']
+            || $original['customerId'] !== $payload['customerId'] || $firstAttempt['mandate_id'] !== $payload['mandateId']
+            || $attempt['mandate_id'] !== $payload['mandateId'] || $attempt['environment'] !== $environment
+            || $payload['amount']['currency'] !== $attempt['currency'] || $attempt['currency'] !== $firstAttempt['currency']
+            || Amount::minor($payload['amount']['value']) !== Amount::minor($attempt['amount'])
+            || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))
+            || !hash_equals($firstAttempt['credential_fingerprint'], hash_hmac('sha256', $firstAttempt['id'], $key))) {
+            throw new \Payment_Exception('Recurring payment authorization mismatch.', [], 409);
+        }
+        foreach (['client_id', 'gateway_id', 'environment', 'customer_mapping', 'profile_id'] as $field) {
+            if ($original['metadata'][$field] !== $expectedMetadata[$field]) {
+                throw new \Payment_Exception('Recurring merchant or Customer identity mismatch.', [], 409);
+            }
+        }
+    }
+
+    private function clearPendingMarkers(array $attempt, string $status): void
+    {
+        // Only retire clearing markers from earlier authenticated deliveries of this payment.
+        $db = $this->attempts->connection;
+        $table = $db->quoteSingleIdentifier('transaction');
+        $identity = [$attempt['invoice_id'], $attempt['gateway_id'], $attempt['payment_id']];
+        $pending = "invoice_id = ? AND gateway_id = ? AND txn_id = ? AND txn_status = 'processing' AND status IN ('received', 'error')";
+        $rows = $db->fetchFirstColumn("SELECT id FROM $table WHERE $pending", $identity);
+        foreach ($rows as $id) {
+            $db->executeStatement("UPDATE $table SET txn_status = ? WHERE id = ? AND $pending", [$status, $id, ...$identity]);
+        }
+    }
+
+    private function isRecurring(array $attempt): bool
+    {
+        return json_decode($attempt['request'], true, flags: JSON_THROW_ON_ERROR)['sequenceType'] === 'recurring';
     }
 
     private function status(Payment $payment): string

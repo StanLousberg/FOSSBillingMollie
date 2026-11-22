@@ -115,6 +115,10 @@ final class RecurringCollectionService
             }
         }
         $id = (int) $invoice->getId();
+        // Terminal recurring attempts release checkout, but another debit requires separate authorization.
+        if ($this->di['em']->getConnection()->fetchOne('SELECT 1 FROM molliepayments_attempt WHERE invoice_id = ? AND mandate_id IS NOT NULL AND consent_version IS NULL', [$id])) {
+            throw new \Payment_Exception('Recurring payment already attempted for this invoice.', [], 409);
+        }
         if (!$this->candidateIds(max($policy), $id - 1, $id, 1, renewalsOnly: true)) {
             throw new \Payment_Exception('Invoice is outside the recurring charge policy.', [], 409);
         }
