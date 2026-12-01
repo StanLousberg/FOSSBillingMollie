@@ -175,3 +175,31 @@ test('activation uses native settings authorization and the admin redirect', fun
     $app->shouldReceive('redirect')->once()->with('/extension/settings/molliepayments')->andReturn(new Symfony\Component\HttpFoundation\RedirectResponse('/staff-area/extension/settings/molliepayments'));
     expect($controller->get_settings($app)->getTargetUrl())->toBe('/staff-area/extension/settings/molliepayments');
 })->with([true, false]);
+
+test('settings show bounded local preview and the current customer pause without a charging action', function (): void {
+    require_once dirname(__DIR__) . '/CollectionContext.php';
+    $ctx = mollieCollectionContext(molliePaymentContext());
+    $ctx->adminMandates = new Box\Mod\Molliepayments\AdminMandateService($ctx->di);
+    $api = mollieMandateAdminApi($ctx, 'collection_preview', ['CSRFToken' => 'disposable-admin-nonce']);
+    $ctx->staff->shouldReceive('hasPermission')->andReturn(true);
+    $client = $ctx->client->getId();
+    $proxy = new class($api) {
+        public function __construct(private readonly Box\Mod\Molliepayments\Api\Admin $api)
+        {
+        }
+
+        public function molliepayments_collection_preview(array $data): array
+        {
+            return $this->api->collection_preview($data);
+        }
+    };
+    $twig = mollieMandateTwig($ctx);
+    $vars = ['admin' => $proxy, 'request' => ['ajax' => false, 'collection_client' => $client], 'CSRFToken' => 'disposable-admin-nonce'];
+    $template = 'mod_molliepayments_settings.html.twig';
+    expect($twig->render($template, $vars))->toContain('Automatic charging is unavailable', 'Provisionally eligible', 'Pause future collection', 'data-fb-api')
+        ->not->toContain('charge_activation_at', 'createRecurring');
+    $api->collection_pause(['client_id' => $client, 'paused' => true]);
+    expect($twig->render($template, $vars))->toContain('Customer paused', 'Resume future collection');
+    $api->collection_policy(['enabled' => false]);
+    expect($twig->render($template, $vars))->toContain('Preview is off')->not->toContain('Disable preview');
+});

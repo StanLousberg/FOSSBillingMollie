@@ -27,11 +27,11 @@ final class RecurringCollectionService
     }
 
     /** Keyset page of provisional outcomes, keyed by native invoice ID. */
-    public function batch(int $afterId = 0, int $limit = 25): array
+    public function batch(int $afterId = 0, int $limit = 25, bool $renewalsOnly = false): array
     {
         $cutoff = $this->previewCutoff();
 
-        return $cutoff === null ? [] : $this->evaluate($this->candidateIds($cutoff, $afterId, PHP_INT_MAX, max(1, min(100, $limit))));
+        return $cutoff === null ? [] : $this->evaluate($this->candidateIds($cutoff, $afterId, PHP_INT_MAX, max(1, min(100, $limit)), $renewalsOnly));
     }
 
     /** Advance past every selected renewal, including those excluded during evaluation. */

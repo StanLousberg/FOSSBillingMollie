@@ -20,6 +20,65 @@
         </form>
     </div>
 </div>
+{% if has_permission('molliepayments', 'manage_settings') and has_permission('invoice', 'manage_gateways') %}
+{% set client = request.collection_client|default(0) %}
+{% set preview = admin.molliepayments_collection_preview({after: request.after|default(0), client_id: client}) %}
+<section class="card mt-3" aria-labelledby="collection-title">
+    <div class="card-header"><h2 id="collection-title" class="card-title">Recurring collection</h2></div>
+    <div class="card-body">
+        <p class="alert alert-warning text-body">Automatic charging is unavailable. Other payment gateways can start a payment before Mollie’s first callback.</p>
+        {% if not preview.available %}
+            <p>Preview unavailable. Run the MolliePayments schema update.</p>
+        {% else %}
+            <h3 class="h4">Renewal invoice preview</h3>
+            <p>{% if preview.cutoff %}Preview cutoff (UTC): <strong>{{ preview.cutoff }}</strong>. Only invoices created after this time qualify.{% else %}Preview is off. Choose a current or future UTC cutoff to start reviewing new invoices.{% endif %}</p>
+            <form action="{{ 'molliepayments/collection_policy'|api_url }}" {{ fb_api_form({reload: true}) }}>
+                <input type="hidden" name="CSRFToken" value="{{ CSRFToken }}">
+                <input type="hidden" name="enabled" value="1">
+                <label for="preview-cutoff" class="form-label">Activation cutoff (UTC)</label>
+                <div class="d-flex flex-wrap gap-2">
+                    <input class="form-control w-auto mw-100" id="preview-cutoff" name="activation_at" required placeholder="YYYY-MM-DD HH:MM:SS" aria-describedby="cutoff-help">
+                    <button class="btn btn-primary" type="submit">{{ preview.cutoff ? 'Update preview cutoff' : 'Enable preview' }}</button>
+                </div>
+                <p class="form-hint" id="cutoff-help">Enter year-month-day and 24-hour time, including seconds.</p>
+            </form>
+            {% if preview.cutoff %}
+                <form class="mt-2" action="{{ 'molliepayments/collection_policy'|api_url }}" {{ fb_api_form({reload: true}) }}>
+                    <input type="hidden" name="CSRFToken" value="{{ CSRFToken }}"><input type="hidden" name="enabled" value="0">
+                    <button class="btn btn-outline-secondary" type="submit">Disable preview</button>
+                </form>
+                {% if preview.rows %}
+                    <div class="table-responsive mt-3"><table class="table"><caption>Due renewal invoices in invoice ID order. Eligibility uses local evidence.</caption>
+                        <thead><tr><th scope="col">Invoice</th><th scope="col">Preview result</th></tr></thead><tbody>
+                        {% for id, reason in preview.rows %}<tr><td>#{{ id }}</td><td>{{ reason == 'mandate_unavailable' ? 'Mandate unverified, invalid or under review' : reason|replace({'_': ' '})|capitalize }}</td></tr>{% endfor %}
+                        </tbody></table></div>
+                {% else %}<p class="mt-3">No due renewal candidates on this page.</p>{% endif %}
+                {% if preview.next %}<a href="{{ 'extension/settings/molliepayments'|url }}?after={{ preview.next }}">Next invoices</a>{% endif %}
+                {% if request.after|default(0) %}<a href="{{ 'extension/settings/molliepayments'|url }}">First invoices</a>{% endif %}
+            {% endif %}
+            {% if preview.review %}<p class="alert alert-warning text-body mt-3">A recurring attempt needs reconciliation. Check its saved attempt and native transaction before taking payment.</p>{% endif %}
+            <hr>
+            <h3 class="h4">Customer collection pause</h3>
+            <p>A pause applies across gateways and environments. The provider mandate and payments already in progress are unaffected.</p>
+            <form method="get" action="{{ 'extension/settings/molliepayments'|url }}">
+                <label for="collection-client" class="form-label">FOSSBilling customer ID</label>
+                <div class="d-flex flex-wrap gap-2"><input type="number" class="form-control w-auto mw-100" id="collection-client" name="collection_client" value="{{ client ?: '' }}" min="1" required>
+                    <button class="btn btn-outline-secondary" type="submit">Check customer</button></div>
+            </form>
+            {% if client %}
+                {% if preview.customer_exists %}
+                    <p class="mt-3">Future collection for customer #{{ client }}: <strong>{{ preview.paused ? 'Paused' : 'Unpaused' }}</strong></p>
+                    <form action="{{ 'molliepayments/collection_pause'|api_url }}" {{ fb_api_form({reload: true}) }}>
+                        <input type="hidden" name="CSRFToken" value="{{ CSRFToken }}"><input type="hidden" name="client_id" value="{{ client }}">
+                        <input type="hidden" name="paused" value="{{ preview.paused ? '0' : '1' }}">
+                        <button class="btn btn-outline-secondary" type="submit">{{ preview.paused ? 'Resume future collection' : 'Pause future collection' }}</button>
+                    </form>
+                {% else %}<p class="mt-3">Customer not found.</p>{% endif %}
+            {% endif %}
+        {% endif %}
+    </div>
+</section>
+{% endif %}
 {% endblock %}
 
 {% block js %}

@@ -260,7 +260,7 @@ One settled first payment must cover every billed order under immutable v4 conse
 
 ## Internal recurring payment creation (issue #10, Phase 2)
 
-The only callers of `PaymentService::createRecurring()` are automated tests with injected Mollie SDK clients. The cron listener still calls only `RecurringCollectionService::cronPage()`. Populating both UTC cutoffs permits verification of invoices created strictly after both instants. It does not connect cron, checkout, an API action or a recovery command to recurring creation.
+Automated tests and the explicit DDEV Test-mode CLI exercise `PaymentService::createRecurring()`. The cron listener still calls only `RecurringCollectionService::cronPage()`. Populating both UTC cutoffs permits verification of invoices created strictly after both instants. It does not connect cron, checkout, an API action or a recovery command to recurring creation.
 
 The creator authenticates the original merchant profile, Customer and explicitly associated mandate under the Customer operation lease. When the mandate response omits scopes, a Customer-specific list filtered by `customer-not-present` must return the same valid mandate. After the provider reads complete, the creator takes Core’s invoice lock, rechecks eligibility and commits a unique active attempt with the native amount, currency, original proof identifiers, exact request and credential-bound idempotency identity. A NULL gateway stays NULL. The committed attempt owns the invoice before the single provider POST starts.
 
@@ -278,3 +278,24 @@ Callbacks and explicit CLI reconciliation fetch the payment by ID using the boun
 | Outage, identity conflict or ambiguous result | Preserve the attempt. A verified paid receipt for an independently paid, canceled, replaced or otherwise unpayable invoice requires manual reconciliation. |
 
 A late creation response cannot overwrite a callback. Duplicate deliveries retain their transaction history. Cron remains preview-only even when both cutoffs are set. There is no scheduled recurring creation or retry path.
+
+## Preview administration and disposable Test-mode validation
+
+Open **Extensions → MolliePayments settings**. Staff with module settings and gateway-management permissions can enable a local preview, choose a current or future UTC cutoff, page through due renewals in invoice ID order and look up a native customer ID to pause or resume future collection. A pause spans mappings and environments. The preview uses historical mandate evidence. The settings page never sets charge activation.
+
+Use the following workflow only on a disposable DDEV installation with a Mollie Test gateway and a Test customer who has completed Hosted Checkout for a first payment with v4 consent. Keep the original order, native invoice, transaction and mandate mapping intact. A deleted customer or a simulated settlement cannot supply that proof.
+
+1. Run the additive module migration. Set the preview cutoff through settings. In the **disposable database only**, deliberately set the independent charge cutoff *before* generating the renewal. For example, run `UPDATE molliepayments_collection_policy SET charge_activation_at = UTC_TIMESTAMP() WHERE client_id = 0 AND activation_at IS NOT NULL AND charge_activation_at IS NULL`. Neither cutoff authorizes cron. Wait until both cutoff seconds have passed.
+2. Generate and issue a due invoice using native renewal generation for the authorized order. Verify the invoice ID, customer, total, currency and absence of other payments. Configure the host’s trusted public URL for the DDEV tunnel before creation so Core generates the correct callback URL.
+3. From the host root run the following commands with the actual disposable IDs. The CLI checks DDEV, the selected gateway, Test credential and invoice owner. Every creation SDK client is bound to that exact Test key.
+
+```sh
+runner=src/modules/Molliepayments/bin/test-recurring.php
+ddev exec php "$runner" profile GATEWAY_ID
+ddev exec php "$runner" check GATEWAY_ID CUSTOMER_ID INVOICE_ID
+ddev exec php "$runner" create GATEWAY_ID CUSTOMER_ID INVOICE_ID
+ddev exec php "$runner" inspect GATEWAY_ID CUSTOMER_ID INVOICE_ID
+```
+
+4. Allow the provider webhook to arrive. Inspect the native transaction and invoice paid state and verify one matching credit and invoice debit. Record the tunnel delivery timestamp and HTTP result separately from the settlement result. If the callback cannot arrive and the provider payment ID was saved, run `reconcile` with the same three IDs and inspect again. This fallback authenticates a provider GET through Core’s transaction claim. It supplies no evidence of webhook delivery. For an unknown POST outcome, preserve the attempt and investigate it without sending another POST.
+5. Restore the disposable charge gate to NULL when finished. Preserve all attempts and native financial history. The public API, customer checkout and cron have no entry point for the recurring creator.

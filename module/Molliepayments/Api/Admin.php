@@ -17,6 +17,31 @@ final class Admin extends AbstractApi
         return $this->getService()->testConnection();
     }
 
+    public function collection_preview(array $data = []): array
+    {
+        $this->requireGatewayPermission();
+        $this->checkPermissions('molliepayments', 'manage_settings');
+        $after = filter_var($data['after'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        $client = filter_var($data['client_id'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($after === false || $client === false) {
+            throw new InformationException('Invalid invoice cursor or customer ID.', [], 400);
+        }
+        $em = $this->di['em'];
+        $db = $em->getConnection();
+        $customerExists = $client && $em->find(\Box\Mod\Client\Entity\Client::class, $client) !== null;
+        try {
+            $cutoff = $db->fetchOne('SELECT activation_at FROM molliepayments_collection_policy WHERE client_id = 0');
+            $rows = (new \Box\Mod\Molliepayments\RecurringCollectionService($this->di))->batch($after, 26, renewalsOnly: true);
+
+            return ['available' => true, 'cutoff' => $cutoff ?: null, 'rows' => array_slice($rows, 0, 25, true),
+                'next' => count($rows) > 25 ? array_keys($rows)[24] : null, 'customer_exists' => $customerExists,
+                'paused' => $customerExists && (bool) $db->fetchOne('SELECT 1 FROM molliepayments_collection_policy WHERE client_id = ?', [$client]),
+                'review' => (bool) $db->fetchOne("SELECT 1 FROM molliepayments_attempt WHERE mandate_id IS NOT NULL AND consent_version IS NULL AND settled_transaction_id IS NULL AND (error IS NOT NULL OR status IN ('creating','paid')) LIMIT 1")];
+        } catch (\Doctrine\DBAL\Exception\TableNotFoundException) {
+            return ['available' => false];
+        }
+    }
+
     public function collection_policy(array $data): bool
     {
         $this->requireGatewayPermission();

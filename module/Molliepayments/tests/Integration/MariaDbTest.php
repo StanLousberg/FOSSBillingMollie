@@ -996,3 +996,29 @@ test('MariaDB parallel recurring reconciliation workers settle one combined nati
         ->and($check->db->fetchFirstColumn("SELECT txn_status FROM $table WHERE invoice_id = ? ORDER BY id", [$id]))->toEqualCanonicalizing(['paid', 'duplicate'])
         ->and(mollieAttempt($check)['settled_transaction_id'])->not->toBeNull();
 });
+
+test('MariaDB native charge guard cannot see an unresolved Mollie POST after its worker exits', function (): void {
+    require_once dirname(__DIR__) . '/RecurringCreationContext.php';
+    $ctx = mollieRecurringFixture(mollieMariaContext());
+    $id = $ctx->invoice->getId();
+    $ctx->db->close();
+    mollieMariaWorkers([static function () use ($id): void {
+        $child = mollieOnboarding(mollieMariaContext(false, $id), false);
+        mollieRecurringTransport($child);
+        $child->mutatePayment = static fn () => throw new RuntimeException('Unknown POST outcome');
+        expect(fn () => $child->payments->createRecurring($id))->toThrow(Payment_Exception::class, 'reconciliation')
+            ->and($child->posts)->toBe(1);
+    }]);
+    $check = mollieMariaContext(false, $id);
+    $lock = 'fb:card-charge:' . $id;
+    expect(FOSSBilling\Core\Doctrine\NamedLock::acquire($check->db, $lock, 0))->toBeTrue();
+    try {
+        expect(mollieAttempt($check)['active_invoice'])->toEqual($id)
+            ->and(Box\Mod\Invoice\PendingPayments::forInvoice($check->db, $id))->toBeNull()
+            ->and(Box\Mod\Invoice\GatewayChargeAttempts::pending($check->db, $id))->toBeNull();
+        $claim = Box\Mod\Invoice\GatewayChargeAttempts::begin($check->db, $id, $check->gateway->getId());
+        expect(Box\Mod\Invoice\GatewayChargeAttempts::pending($check->db, $id)['id'])->toBe($claim);
+    } finally {
+        FOSSBilling\Core\Doctrine\NamedLock::release($check->db, $lock);
+    }
+});
