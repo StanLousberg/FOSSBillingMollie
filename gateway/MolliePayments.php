@@ -88,6 +88,27 @@ class Payment_Adapter_MolliePayments extends Payment_AdapterAbstract
         $this->payments()->processTransaction($id, $data, $gateway_id);
     }
 
+    public function cancelSubscription(string $subscriptionId): void
+    {
+        $this->payments()->subscriptionStatus((int) $this->getParam('gateway_id'), $subscriptionId, cancel: true);
+    }
+
+    public function canCancelSubscription(string $subscriptionId): bool
+    {
+        try {
+            $this->getSubscriptionStatus($subscriptionId);
+
+            return true;
+        } catch (Payment_Exception) {
+            return false;
+        }
+    }
+
+    public function getSubscriptionStatus(string $subscriptionId): string
+    {
+        return $this->payments()->subscriptionStatus((int) $this->getParam('gateway_id'), $subscriptionId);
+    }
+
     private function payments(): Box\Mod\Molliepayments\PaymentService
     {
         if ($this->di === null) {

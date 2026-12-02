@@ -8,9 +8,11 @@ use Box\Mod\Client\Entity\Client;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
+use Box\Mod\Molliepayments\Support\Timestamps;
 use Box\Mod\Order\Entity\Order;
 use Mollie\Api\Http\Data\Date;
 use Mollie\Api\Http\Data\Money;
+use Mollie\Api\Http\Requests\CancelSubscriptionRequest;
 use Mollie\Api\Http\Requests\CreateSubscriptionRequest;
 use Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest;
 use Mollie\Api\Http\Requests\GetSubscriptionRequest;
@@ -77,6 +79,12 @@ final class SubscriptionCreation
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
         }
 
+        if ($this->orderEnded($order->getId())) {
+            $this->cancelRemote($client, $request, $sid);
+            $this->attempts->update($id, ['subscription_terminated_at' => Timestamps::now()]);
+
+            return;
+        }
         $this->createNative($service, $owner, $gateway, $attempt, $request, $sid);
     }
 
@@ -88,33 +96,109 @@ final class SubscriptionCreation
             if ($sid === null) {
                 throw new \UnexpectedValueException();
             }
-            $remote = $client->send(new GetSubscriptionRequest($request['customer'], $sid));
-            $this->assertIdentity($remote, $request, false);
-            if ($remote->id !== $sid) {
-                throw new \UnexpectedValueException();
-            }
+            $remote = $this->read($client, $request, $sid);
             $this->attempts->update($attempt['id'], ['subscription_id' => $sid]);
-            $this->assertIdentity($remote, $request);
-            if (!$remote->isActive()) {
+            $attempt['subscription_id'] = $sid;
+            $service = $this->di['mod_service']('Invoice', 'Subscription');
+            $native = $service->getSubscriptionRepository()->findOneBy(['sid' => $sid, 'payGateway' => $gateway]);
+            if ($native !== null && ($native->getRelType() !== 'invoice' || $native->getRelId() !== (int) $attempt['invoice_id']
+                || $native->getClientId() !== (int) $attempt['client_id'])) {
                 throw new \UnexpectedValueException();
             }
+            $status = $this->nativeStatus($remote);
+            if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled')) {
+                $this->cancelRemote($client, $request, $sid);
+                $status = 'canceled';
+            }
+            if ($native !== null) {
+                if ($status === 'canceled') {
+                    $service->confirmCancellationFromGateway($native->getId(), $sid, (int) $gateway->getId());
+                    $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+                } elseif ($native->getStatus() !== $status) {
+                    $service->updateStatusForGatewayLink($native->getId(), $sid, (int) $gateway->getId(), $status);
+                }
+
+                return;
+            }
+            if ($status === 'canceled') {
+                $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+
+                return;
+            }
+            $this->assertIdentity($remote, $request);
         } catch (\Throwable) {
             throw new \Payment_Exception('Mollie subscription recovery requires review of the saved request and provider schedule.', [], 409);
         }
-        $service = $this->di['mod_service']('Invoice', 'Subscription');
         $owner = $this->di['em']->find(Client::class, (int) $attempt['client_id']);
         if (!$owner instanceof Client || $owner->getCurrency() !== $request['currency']) {
             throw new \Payment_Exception('Subscription owner or currency changed.', [], 409);
         }
-        if ($service->getSubscriptionRepository()->findOneBy(['sid' => $sid, 'payGateway' => $gateway]) === null) {
-            $this->createNative($service, $owner, $gateway, $attempt, $request, $sid);
+        $this->createNative($service, $owner, $gateway, $attempt, $request, $sid, $status);
+    }
+
+    private function orderEnded(int $orderId): bool
+    {
+        $status = $this->attempts->connection->fetchOne('SELECT status FROM client_order WHERE id = ?', [$orderId]);
+
+        return $status === false || $status === Order::STATUS_CANCELED;
+    }
+
+    public function status(array $attempt, MollieApiClient $client, bool $cancel): string
+    {
+        $request = json_decode($attempt['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
+        $sid = $attempt['subscription_id'];
+        $remote = $this->read($client, $request, $sid);
+        $status = $this->nativeStatus($remote);
+        if ($cancel && $status !== 'canceled') {
+            $this->cancelRemote($client, $request, $sid);
+
+            return 'canceled';
+        }
+
+        return $status;
+    }
+
+    private function cancelRemote(MollieApiClient $client, array $request, string $sid): void
+    {
+        try {
+            $client->send(new CancelSubscriptionRequest($request['customer'], $sid));
+        } catch (\Throwable) {
+            // A failed response can follow a successful DELETE. The GET decides the outcome.
+        }
+        if ($this->nativeStatus($this->read($client, $request, $sid)) !== 'canceled') {
+            throw new \UnexpectedValueException();
         }
     }
 
-    private function createNative(\Box\Mod\Invoice\ServiceSubscription $service, Client $owner, PayGateway $gateway, array $attempt, array $request, string $sid): void
+    private function read(MollieApiClient $client, array $request, string $sid): Subscription
+    {
+        if (!preg_match('/^sub_[a-zA-Z0-9]{1,124}$/D', $sid) || !preg_match('/^cst_[a-zA-Z0-9_]+$/D', $request['customer'])) {
+            throw new \UnexpectedValueException();
+        }
+        $remote = $client->send(new GetSubscriptionRequest($request['customer'], $sid));
+        $this->assertIdentity($remote, $request, false);
+        if ($remote->id !== $sid) {
+            throw new \UnexpectedValueException();
+        }
+
+        return $remote;
+    }
+
+    private function nativeStatus(Subscription $remote): string
+    {
+        $status = $remote->status instanceof \BackedEnum ? $remote->status->value : $remote->status;
+
+        return match ($status) {
+            'active', 'pending', 'suspended' => $status,
+            'canceled', 'completed' => 'canceled',
+            default => throw new \UnexpectedValueException(),
+        };
+    }
+
+    private function createNative(\Box\Mod\Invoice\ServiceSubscription $service, Client $owner, PayGateway $gateway, array $attempt, array $request, string $sid, string $status = 'active'): void
     {
         $service->create($owner, $gateway, [
-            'sid' => $sid, 'status' => 'active', 'period' => $request['period'],
+            'sid' => $sid, 'status' => $status, 'period' => $request['period'],
             'currency' => $request['currency'], 'amount' => $request['amount'],
             'rel_type' => 'invoice', 'rel_id' => (int) $attempt['invoice_id'],
         ]);

@@ -143,6 +143,17 @@ test('client template renders native filters CSRF and an unchecked explicit cons
         ->and($xpath->query('//form[@id="molliepayments-onboarding"]/input[@name="consent_version" and @value="' . PaymentService::CONSENT_VERSION . '"]')->length)->toBe(1);
 });
 
+test('the Test preview authorization page presents one payment action', function (): void {
+    $html = mollieRenderOnboarding(['collection_enabled' => true, 'can_pay_once' => false, 'can_verify' => false]);
+    $document = new DOMDocument();
+    @$document->loadHTML($html);
+    $xpath = new DOMXPath($document);
+    expect($xpath->query('//form//button[@type="submit"]')->length)->toBe(1)
+        ->and($xpath->evaluate('normalize-space(//form[@id="molliepayments-onboarding"]//button)'))->toBe('Authorize and pay')
+        ->and($html)->not->toContain('Pay once')
+        ->and($html)->toContain('Authorize Mollie to collect future renewals automatically and pay this invoice.');
+});
+
 test('client template fallback supports symlinked installations and native theme precedence', function (): void {
     $di = Tests\Helpers\container();
     $loader = new Twig\Loader\ArrayLoader([]);

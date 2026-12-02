@@ -4,7 +4,7 @@ The approved future architecture uses Mollie Subscriptions for payment schedulin
 
 MolliePayments implements one-time Mollie Checkout through FOSSBilling's native invoice gateway interface. It is a development integration, **not a production-ready release**. Automated tests use fake Mollie responses and disposable accounting databases. A real Mollie Test payment and public webhook must also be verified before deployment.
 
-Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. Mollie Subscription creation and native registration are implemented behind a disabled runtime gate. Native subscription renewal receipts and discrepancy notices are implemented. Cancellation, refunds and chargeback accounting remain pending. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
+Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. The opt-in disposable Test preview covers Mollie Subscription creation, native registration, receipt processing, cancellation and discrepancy notices. Refunds and chargeback accounting remain outside this phase. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
 
 ## Enable and validate
 
@@ -172,7 +172,7 @@ Onboarding states are `pending_payment`, `payment_failed`, `pending_mandate`, `m
 
 The page's **Check existing payment and mandate** POST (`client/molliepayments/onboarding_verify`) checks an already settled attempt using its original processed native transaction and fresh provider GETs, without creating a transaction. An unsettled payment still uses the existing native claimed financial recovery path. Neither path creates another payment or mandate. Webhook redelivery and the existing CLI `reconcile.php` command also reverify onboarding without a browser session. A mandate outage or pending/invalid/missing mandate does not undo paid invoice accounting. A worker lease fences late mandate observations; a competing check can finish first, so repeat the read-only check if it is still pending.
 
-Runtime subscription creation stays disabled. Retry communications, refunds and chargebacks remain outside this phase. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
+Runtime subscription creation is off by default and the disposable Test preview requires explicit host opt-in. Retry communications, refunds and chargebacks remain outside this phase. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
 
 
 ## Verified transaction invoice association

@@ -109,4 +109,7 @@ class MolliePaymentAttempt
 
     #[ORM\Column(length: 128, nullable: true)]
     public ?string $subscriptionId = null;
+
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $subscriptionTerminatedAt = null;
 }

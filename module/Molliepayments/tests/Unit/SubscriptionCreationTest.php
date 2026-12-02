@@ -165,13 +165,11 @@ test('reserved recovery remembers the provider identity despite changed local an
     mollieWebhook($ctx);
     mollieSubscriptionActivate($ctx);
     expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class);
-    $ctx->order->setPrice('20.00')->setStatus('canceled')
+    $ctx->order->setPrice('20.00')
         ->setExpiresAt(mollieSubscriptionDate($ctx->order, 'setExpiresAt', 'yesterday'));
     $ctx->mandateStatus = 'invalid';
     $ctx->em->flush();
     $ctx->changeSubscription = static function (array $response): array {
-        $response['status'] = 'canceled';
-        $response['nextPaymentDate'] = null;
         $response['amount']['value'] = '20.00';
 
         return $response;
@@ -198,3 +196,181 @@ test('historical first authorization never enrolls an order', function (): void 
         ->and(mollieAttempt($ctx)['subscription_request'])->toBeNull()
         ->and($ctx->subscriptionRequests)->toBeEmpty();
 });
+
+test('subscription cron selects fresh enrollment evidence before historical onboarding rows', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    $row = mollieAttempt($ctx);
+    $repo = new Box\Mod\Molliepayments\Repository\AttemptRepository($ctx->db);
+    $row['active_invoice'] = null;
+    $row['payment_id'] = null;
+    $row['status'] = 'paid';
+    $row['settled_transaction_id'] = 1;
+    $row['onboarding_status'] = 'ready';
+    for ($i = 1; $i <= 6; ++$i) {
+        $ctx->db->insert('molliepayments_attempt', array_replace($row, [
+            'id' => str_repeat((string) $i, 32), 'idempotency_key' => str_repeat((string) ($i + 1), 32),
+            'updated_at' => '2025-01-01 00:00:00',
+        ]));
+    }
+    $request = json_decode($row['request'], true, 512, JSON_THROW_ON_ERROR);
+    $request['metadata']['subscription_enrollment'] = '1';
+    $ctx->db->update('molliepayments_attempt', [
+        'request' => json_encode($request, JSON_THROW_ON_ERROR), 'status' => 'paid', 'onboarding_status' => 'ready',
+        'settled_transaction_id' => 1, 'updated_at' => '2025-01-02 00:00:00',
+    ], ['id' => $row['id']]);
+    $version = Box\Mod\Molliepayments\PaymentService::CONSENT_VERSION;
+
+    expect($repo->subscriptionCandidates($version, true))->toBe([$row['id']])
+        ->and($repo->subscriptionCandidates($version, false))->toBe([]);
+    $repo->update($row['id'], ['subscription_request' => '{}']);
+    expect($repo->subscriptionCandidates($version, true))->toBe([]);
+});
+
+test('native Mollie cancellation verifies provider status and leaves the shared mandate alone', function (string $outcome): void {
+    if (!method_exists(Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')) {
+        test()->markTestSkipped('Requires the native gateway cancellation confirmation contract.');
+    }
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    mollieProvisionSubscription($ctx);
+    $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
+    $native = $ctx->em->getRepository(Subscription::class)->findOneBy([]);
+    $service = $ctx->services['invoice/subscription'];
+    $remote = $outcome === 'completed' ? 'completed' : 'active';
+    $deletes = 0;
+    $ctx->changeSubscription = static function (array $resource) use (&$remote): array {
+        $resource['status'] = $remote;
+        $resource['amount']['value'] = '99.00';
+
+        return $resource;
+    };
+    $ctx->responses[Mollie\Api\Http\Requests\CancelSubscriptionRequest::class] = static function ($pending) use ($outcome, &$remote, &$deletes) {
+        ++$deletes;
+        expect($pending->createPsrRequest()->getUri()->getPath())->toEndWith('/customers/cst_disposable/subscriptions/sub_disposable');
+        if ($outcome === 'verified') {
+            $remote = 'canceled';
+        }
+        throw new RuntimeException('fixture lost DELETE response');
+    };
+    if ($outcome === 'states') {
+        foreach (['pending', 'suspended', 'active'] as $remote) {
+            expect($adapter->getSubscriptionStatus('sub_disposable'))->toBe($remote)
+                ->and($native->getStatus())->toBe($remote);
+        }
+        expect($deletes)->toBe(0);
+
+        return;
+    }
+    if ($outcome !== 'completed') {
+        $get = Mollie\Api\Http\Requests\GetSubscriptionRequest::class;
+        $response = $ctx->responses[$get];
+        $ctx->responses[$get] = new Mollie\Api\Fake\SequenceMockResponse($response, $response);
+    }
+    expect(method_exists($adapter, 'cancelSubscriptionAtPeriodEnd'))->toBeFalse();
+    if ($outcome === 'unverified') {
+        expect(fn () => $service->cancel($native))->toThrow(Payment_Exception::class)
+            ->and($native->getStatus())->toBe('active')
+            ->and(mollieAttempt($ctx)['subscription_terminated_at'])->toBeNull();
+    } else {
+        $service->cancel($native);
+        $ctx->responses[Mollie\Api\Http\Requests\GetSubscriptionRequest::class] = static fn () => Mollie\Api\Fake\MockResponse::ok(mollieSubscriptionResource($ctx));
+        $service->cancel($native);
+        expect($adapter->getSubscriptionStatus('sub_disposable'))->toBe('canceled')
+            ->and($native->hasGatewayCancellationConfirmation())->toBeTrue()
+            ->and(mollieAttempt($ctx)['subscription_terminated_at'])->not->toBeNull();
+    }
+    expect($deletes)->toBe($outcome === 'completed' ? 0 : 1)
+        ->and(mollieAttempt($ctx)['mandate_status'])->toBe('valid')
+        ->and(mollieAttempt($ctx)['subscription_order_id'])->toBe($ctx->order->getId());
+})->with(['verified', 'unverified', 'completed', 'states']);
+
+test('cron cancels a recovered schedule for a canceled or deleted order without registering it', function (bool $deleted): void {
+    if (!method_exists(Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')) {
+        test()->markTestSkipped('Requires the native gateway cancellation confirmation contract.');
+    }
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx, static fn () => throw new RuntimeException('fixture lost POST response'));
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class);
+    if ($deleted) {
+        $ctx->em->remove($ctx->order);
+    } else {
+        $ctx->order->setStatus('canceled');
+    }
+    $ctx->em->flush();
+    $remote = 'active';
+    $ctx->changeSubscription = static function (array $resource) use (&$remote): array {
+        $resource['status'] = $remote;
+        $resource['amount']['value'] = '99.00';
+
+        return $resource;
+    };
+    $ctx->responses[Mollie\Api\Http\Requests\CancelSubscriptionRequest::class] = static function () use ($ctx, &$remote) {
+        $remote = 'canceled';
+
+        return Mollie\Api\Fake\MockResponse::ok(mollieSubscriptionResource($ctx));
+    };
+    $get = Mollie\Api\Http\Requests\GetSubscriptionRequest::class;
+    $response = $ctx->responses[$get];
+    $ctx->responses[$get] = new Mollie\Api\Fake\SequenceMockResponse($response, $response);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => '2025-01-01 00:00:00'], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->payments->retrySubscriptionCreation();
+
+    expect($remote)->toBe('canceled')
+        ->and(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
+        ->and(mollieAttempt($ctx)['subscription_terminated_at'])->not->toBeNull()
+        ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(0);
+})->with([false, true]);
+
+test('the Test preview enrolls through the normal gateway and explicit consent', function (string $scope): void {
+    if (!method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment')) {
+        test()->markTestSkipped('Requires the native gateway receipt and cancellation contracts.');
+    }
+    $previous = getenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS');
+    putenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS');
+    try {
+        $ctx = mollieOnboarding(molliePaymentContext($scope === 'live' ? 'live' : 'test'));
+        mollieSetPaymentMode($ctx, $scope === 'both' ? 'both' : 'recurring_only');
+        $ctx->gateway->setAllowRecurrent($scope === 'native_toggle');
+        $ctx->invoice->setGateway($ctx->gateway);
+        $ctx->em->flush();
+        $old = $ctx->payments->consentNotice($ctx->invoice->getId());
+        expect($old['collection_enabled'])->toBeFalse();
+        putenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS=1');
+        $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
+        expect($adapter->getConfig()['supports_subscriptions'])->toBeFalse()
+            ->and($adapter->getHtml(null, $ctx->invoice->getId(), false))->toContain('/molliepayments/onboarding/');
+        $page = $ctx->payments->consentNotice($ctx->invoice->getId());
+        if ($scope !== 'eligible') {
+            expect($page['collection_enabled'])->toBeFalse();
+            mollieFirst($ctx);
+            expect($ctx->payload['metadata'])->not->toHaveKey('subscription_enrollment');
+
+            return;
+        }
+
+        expect($page['collection_enabled'])->toBeTrue()
+            ->and($page['can_pay_once'])->toBeFalse()
+            ->and($page['consent_notice_text'])->toContain('fixed card payments');
+        expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $old['consent_digest'], $old['scope_hash']))->toThrow(Payment_Exception::class);
+        expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), false, $page['consent_digest'], $page['scope_hash']))->toThrow(Payment_Exception::class);
+        expect($ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $page['consent_digest'], $page['scope_hash']))->toContain('https://www.mollie.com/checkout/');
+        expect($ctx->payload['metadata']['subscription_enrollment'])->toBe('1')
+            ->and($ctx->payload['method'])->toBe('creditcard');
+        mollieSubscriptionProvider($ctx);
+        mollieWebhook($ctx);
+        mollieSubscriptionActivate($ctx);
+        $ctx->db->update('molliepayments_attempt', ['updated_at' => '2025-01-01 00:00:00'], ['id' => mollieAttempt($ctx)['id']]);
+        $ctx->payments->retrySubscriptionCreation();
+        expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
+            ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
+    } finally {
+        putenv($previous === false ? 'MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS' : 'MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS=' . $previous);
+    }
+})->with(['eligible', 'live', 'native_toggle', 'both']);
