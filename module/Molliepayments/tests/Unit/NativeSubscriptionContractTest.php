@@ -481,6 +481,16 @@ test('authenticated subscription callback records the native receipt once and pr
     }
     $ctx->payments->processTransaction($tx->getId(), $data, $ctx->gateway->getId());
 
+    if ($case === 'matching') {
+        $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('processing');
+        $ctx->em->persist($duplicate);
+        $ctx->em->flush();
+        $ctx->payments->processTransaction($duplicate->getId(), $data, $ctx->gateway->getId());
+        expect($duplicate->getStatus())->toBe('processed')
+            ->and($duplicate->getGatewayCompletionState())->toBe(Box\Mod\Invoice\Entity\Transaction::GATEWAY_COMPLETION_DONE)
+            ->and($duplicate->getInvoice())->toBeNull();
+    }
+
     expect($tx->getOriginalInvoiceId())->toBe($ctx->invoice->getId())
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2)
         ->and($tx->getInvoice()?->getStatus())->toBe(in_array($case, ['matching', 'existing', 'interrupted'], true) ? 'paid' : null)
@@ -488,30 +498,42 @@ test('authenticated subscription callback records the native receipt once and pr
         ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe($case === 'delayed' ? 1 : 2);
 })->with(['matching', 'delayed', 'short', 'pending', 'existing', 'independent', 'interrupted', 'subscription', 'profile', 'customer', 'environment']);
 
-test('subscription discrepancies queue only for authorized staff through the native editable template', function (): void {
-    $ctx = mollieNativeSubscriptionContext();
+function mollieSubscriptionNoticeMail(object $ctx): EmailService
+{
     $adminClass = Box\Mod\Staff\Entity\Admin::class;
     (new SchemaTool($ctx->em))->createSchema(array_map($ctx->em->getClassMetadata(...), [EmailTemplate::class, QueuedEmail::class, $adminClass]));
     $reader = (new $adminClass())->setEmail('invoice-reader@example.invalid');
+    $second = (new $adminClass())->setEmail('second-reader@example.invalid');
     $other = (new $adminClass())->setEmail('unrelated-staff@example.invalid');
     $ctx->em->persist($reader);
+    $ctx->em->persist($second);
     $ctx->em->persist($other);
     $ctx->em->flush();
     $ctx->services['staff'] = Mockery::mock(Box\Mod\Staff\Service::class);
     $ctx->services['staff']->shouldReceive('hasPermission')->with($reader, 'invoice', 'view')->andReturn(true);
+    $ctx->services['staff']->shouldReceive('hasPermission')->with($second, 'invoice', 'view')->andReturn(true);
     $ctx->services['staff']->shouldReceive('hasPermission')->with($other, 'invoice', 'view')->andReturn(false);
     $ctx->di['api_guest'] = Mockery::mock()->shouldReceive('system_company')->andReturn([])->getMock();
     $ctx->di['mod'] = $ctx->di->protect(static fn (string $module) => Mockery::mock()->shouldReceive('getConfig')->andReturn([])->getMock());
     $ctx->di['twig_factory'] = new TwigFactory($ctx->di);
     $system = Mockery::mock(Box\Mod\System\Service::class)->makePartial();
     $system->setDi($ctx->di);
+    $system->shouldReceive('getParamValue')->byDefault()->andReturnNull();
+    $system->shouldReceive('getParamValue')->with('invoice_number_padding')->andReturn(5);
     $system->shouldReceive('getParamValue')->with('company_email')->andReturn('hosting@example.invalid');
     $system->shouldReceive('getParamValue')->with('company_name')->andReturn('Example Hosting');
+    $system->shouldReceive('getCompany')->andReturn([]);
     $ctx->services['system'] = $system;
     $email = new EmailService();
     $email->setDi($ctx->di);
     $ctx->services['email'] = $email;
 
+    return $email;
+}
+
+test('subscription discrepancies queue only for authorized staff through the native editable template', function (): void {
+    $ctx = mollieNativeSubscriptionContext();
+    $email = mollieSubscriptionNoticeMail($ctx);
     $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di);
     $args = [$ctx->invoice, $ctx->order, $ctx->client, 'sub_disposable'];
     $notice->compare(...[...$args, 1234, 'EUR', null]);
@@ -520,14 +542,19 @@ test('subscription discrepancies queue only for authorized staff through the nat
     $notice->compare(...[...$args, 1200, 'EUR', null]); // Same discrepancy at payment.
     $notice->compare(...[...$args, 1200, 'USD', null]);
     $queued = $ctx->em->getRepository(QueuedEmail::class)->findAll();
-    expect($queued)->toHaveCount(2)
-        ->and(array_map(fn ($mail) => $mail->getRecipient(), $queued))->toBe(['invoice-reader@example.invalid', 'invoice-reader@example.invalid'])
+    expect($queued)->toHaveCount(4)
+        ->and(array_count_values(array_map(fn ($mail) => $mail->getRecipient(), $queued)))->toEqual(['invoice-reader@example.invalid' => 2, 'second-reader@example.invalid' => 2])
         ->and($queued[0]->getSubject())->toContain('Mollie subscription amount mismatch');
     $ctx->services['email'] = Mockery::mock(EmailService::class);
-    $ctx->services['email']->shouldReceive('sendTemplate')->once()->andThrow(new RuntimeException('fixture queue unavailable'));
+    $ctx->services['email']->shouldReceive('sendTemplate')->once()->ordered()->andReturnUsing($email->sendTemplate(...));
+    $ctx->services['email']->shouldReceive('sendTemplate')->once()->ordered()->andThrow(new RuntimeException('fixture queue unavailable'));
     $notice->compare(...[...$args, 1300, 'EUR', null]);
-    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(2)
-        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(2);
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(5)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(5);
+    $ctx->services['email'] = $email;
+    $notice->compare(...[...$args, 1300, 'EUR', null]);
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(6)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(6);
 });
 
 test('native issuance checks the exact Mollie schedule and handles a provider outage without a false discrepancy', function (bool $outage): void {
@@ -563,15 +590,19 @@ test('native issuance checks the exact Mollie schedule and handles a provider ou
                     'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable', 'interval' => '1 month',
                     '_links' => ['profile' => ['href' => 'https://api.mollie.com/v2/profiles/pfl_disposable']],
                     'metadata' => ['subscription_attempt' => $id], 'nextPaymentDate' => $ctx->order->getExpiresAt()->format('Y-m-d'),
-                    'amount' => ['currency' => 'EUR', 'value' => '12.34'],
+                    'amount' => ['currency' => 'EUR', 'value' => '12.00'],
                 ]);
             },
         ])->setApiKey($key);
     });
     $ctx->di['event_dispatcher']->addListener(AfterAdminInvoiceIssueEvent::class, static fn ($event) => $notice->issued($event->invoiceId));
-    $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
     $renewal = $ctx->invoiceService->generateForOrder($ctx->order);
+    mollieSubscriptionNoticeMail($ctx);
+    $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
     expect($ctx->invoiceService->issueInvoice($renewal, ['use_credits' => false]))->toBeTrue()
         ->and($requests)->toBe(1)
-        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(0);
+        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($outage ? 0 : 2)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe($outage ? 0 : 2);
+    $notice->issued($renewal->getId());
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($outage ? 0 : 2);
 })->with([false, true]);

@@ -88,36 +88,44 @@ final class SubscriptionNotice
             }
             $fingerprint = hash('sha256', implode('|', [$sid, $invoice->getId(), $expected, $invoice->getCurrency(), $amount, $currency]));
             $db = $this->di['em']->getConnection();
-            $db->transactional(function () use ($db, $fingerprint, $invoice, $order, $client, $sid, $amount, $currency, $nextDate, $expected): void {
-                $db->insert('molliepayments_subscription_discrepancy', ['fingerprint' => $fingerprint]);
-                $message = [
-                    'code' => 'mod_molliepayments_subscriptiondiscrepancy',
-                    'invoice_number' => trim($invoice->getSerie() . $invoice->getNr()), 'invoice_id' => $invoice->getId(),
-                    'invoice_url' => $this->di['url']->adminLink('invoice/manage/' . $invoice->getId()),
-                    'customer_name' => trim($client->getFirstName() . ' ' . $client->getLastName()), 'customer_id' => $client->getId(),
-                    'order_name' => $order->getTitle(), 'order_id' => $order->getId(),
-                    'invoice_amount' => Amount::decimal($expected), 'invoice_currency' => $invoice->getCurrency(),
-                    'provider_amount' => Amount::decimal($amount), 'provider_currency' => $currency,
-                    'difference' => $currency === $invoice->getCurrency() ? Amount::decimal($amount - $expected) : null,
-                    'subscription_id' => $sid, 'next_date' => $nextDate,
-                ];
-                $staff = $this->di['mod_service']('Staff');
-                $sent = false;
-                foreach ($this->di['em']->getRepository(Admin::class)->findBy(['status' => Admin::STATUS_ACTIVE]) as $admin) {
-                    if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')) {
-                        continue;
-                    }
-                    if (!$this->di['mod_service']('Email')->sendTemplate($message + ['to_admin' => $admin->getId()])) {
-                        throw new \UnexpectedValueException();
-                    }
-                    $sent = true;
+            if ($db->fetchOne('SELECT 1 FROM molliepayments_subscription_discrepancy WHERE fingerprint = ?', [$fingerprint])) {
+                return;
+            }
+            $message = [
+                'code' => 'mod_molliepayments_subscriptiondiscrepancy',
+                'invoice_number' => trim($invoice->getSerie() . $invoice->getNr()), 'invoice_id' => $invoice->getId(),
+                'invoice_url' => $this->di['url']->adminLink('invoice/manage/' . $invoice->getId()),
+                'customer_name' => trim($client->getFirstName() . ' ' . $client->getLastName()), 'customer_id' => $client->getId(),
+                'order_name' => $order->getTitle(), 'order_id' => $order->getId(),
+                'invoice_amount' => Amount::decimal($expected), 'invoice_currency' => $invoice->getCurrency(),
+                'provider_amount' => Amount::decimal($amount), 'provider_currency' => $currency,
+                'difference' => $currency === $invoice->getCurrency() ? Amount::decimal($amount - $expected) : null,
+                'subscription_id' => $sid, 'next_date' => $nextDate,
+            ];
+            $staff = $this->di['mod_service']('Staff');
+            $eligible = false;
+            foreach ($this->di['em']->getRepository(Admin::class)->findBy(['status' => Admin::STATUS_ACTIVE]) as $admin) {
+                if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')) {
+                    continue;
                 }
-                if (!$sent) {
-                    throw new \UnexpectedValueException();
+                $eligible = true;
+                $recipientFingerprint = hash('sha256', $fingerprint . ':' . $admin->getId());
+                try {
+                    $db->transactional(function () use ($db, $recipientFingerprint, $message, $admin): void {
+                        $db->insert('molliepayments_subscription_discrepancy', ['fingerprint' => $recipientFingerprint]);
+                        if (!$this->di['mod_service']('Email')->sendTemplate($message + ['to_admin' => $admin->getId()])) {
+                            throw new \UnexpectedValueException();
+                        }
+                    });
+                } catch (UniqueConstraintViolationException $e) {
+                    if (!$db->fetchOne('SELECT 1 FROM molliepayments_subscription_discrepancy WHERE fingerprint = ?', [$recipientFingerprint])) {
+                        throw $e;
+                    }
                 }
-            });
-        } catch (UniqueConstraintViolationException) {
-            // An identical discrepancy was already queued.
+            }
+            if (!$eligible) {
+                throw new \UnexpectedValueException();
+            }
         } catch (\Throwable) {
             $this->di['logger']->warning('Mollie amount discrepancy notification could not be queued. Review invoice {invoice_id} and subscription {subscription_id}.', ['invoice_id' => $invoice->getId(), 'subscription_id' => $sid, 'expected' => $expected === null ? null : Amount::decimal($expected), 'received' => Amount::decimal($amount), 'currency' => $currency]);
         }

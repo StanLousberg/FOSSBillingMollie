@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Box\Mod\Molliepayments;
 
 use Box\Mod\Client\Entity\Client;
+use Box\Mod\Client\Entity\ClientBalance;
 use Box\Mod\Invoice\Entity\Invoice;
 use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
@@ -111,8 +112,10 @@ final class SubscriptionRenewal
             if (!$existing) {
                 $term = $createdAt->format('Y-m-d');
                 if ($tx->getOriginalInvoiceId() !== null) {
+                    $associatedTerm = $target?->getDueAt()?->format('Y-m-d');
                     if ($tx->getOriginalInvoiceId() !== $source->getId() || $tx->getSId() !== $sid
-                        || ($target !== null && (!$order instanceof Order || !$this->matchesTerm($target, $order, $subscription, $term)))) {
+                        || ($target !== null && (!$order instanceof Order || $associatedTerm === null
+                            || $associatedTerm < $request['date'] || !$this->matchesTerm($target, $order, $subscription, $associatedTerm)))) {
                         throw new \Payment_Exception('Stored subscription receipt association conflicts.', [], 409);
                     }
                 } else {
@@ -145,6 +148,9 @@ final class SubscriptionRenewal
                 }
                 $tx->setTxnId($payment->id)->setTxnStatus('paid')->setType(\Payment_Transaction::TXTYPE_PAYMENT)
                     ->setAmount(Amount::decimal($amount))->setCurrency($currency);
+                if ($target === null) {
+                    $tx->setNote('Verified Mollie subscription payment requires billing term reconciliation.');
+                }
                 $em->flush();
                 if ($currency !== $client->getCurrency()) {
                     if ($target instanceof Invoice && $order instanceof Order) {
@@ -160,7 +166,31 @@ final class SubscriptionRenewal
                     $em->flush();
                 }
             }
-            $invoiceService->recordGatewayPayment($tx, $client, $payment->id, $description, 'transaction', (string) $tx->getId());
+            if (!$invoiceService->recordGatewayPayment($tx, $client, $payment->id, $description, 'transaction', (string) $tx->getId())) {
+                $balances = $em->getRepository(ClientBalance::class);
+                if ($balances->findOneBy(['gatewayTransactionId' => $tx->getId()]) instanceof ClientBalance) {
+                    throw new \Payment_Exception('The recorded Mollie payment requires staff reconciliation.', [], 409);
+                }
+                $receipt = $balances->findOneBy(['gatewayReceiptKey' => hash('sha256', $gatewayId . ':' . $payment->id)]);
+                $canonicalId = $receipt?->getGatewayTransactionId();
+                if ($canonicalId !== null) {
+                    $canonical = $em->find(Transaction::class, $canonicalId);
+                    if (!$canonical instanceof Transaction || $canonical->getGateway()?->getId() !== $gatewayId
+                        || $canonical->getTxnId() !== $payment->id || $canonical->getTxnStatus() !== 'paid') {
+                        throw new \Payment_Exception('The recorded Mollie payment requires staff reconciliation.', [], 409);
+                    }
+                    $em->refresh($canonical);
+                    if ($canonical->getGatewayCompletionState() !== Transaction::GATEWAY_COMPLETION_DONE) {
+                        $invoiceService->completeGatewayPayment($canonical);
+                    }
+                }
+                $tx->setInvoice(null)->setTxnId($payment->id)->setTxnStatus('paid')
+                    ->setStatus(Transaction::STATUS_PROCESSED)->setGatewayCompletionState(Transaction::GATEWAY_COMPLETION_DONE)
+                    ->setError(null)->setErrorCode(null);
+                $em->flush();
+
+                return;
+            }
             if (!$existing && $target instanceof Invoice && $order instanceof Order) {
                 (new SubscriptionNotice($this->di))->compare($target, $order, $client, $sid, $amount, $currency, null);
             }

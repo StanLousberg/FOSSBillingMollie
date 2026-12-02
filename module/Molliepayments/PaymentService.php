@@ -641,11 +641,13 @@ final class PaymentService
         $db = $this->attempts->connection;
         $ids = $db->fetchFirstColumn(
             "SELECT a.id FROM molliepayments_attempt a
-             WHERE a.environment = 'test' AND a.status = 'paid' AND (a.subscription_request IS NOT NULL OR a.onboarding_status = 'ready')
+             WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ?
+               AND (a.subscription_request IS NOT NULL OR (a.onboarding_status = 'ready'
+                 AND JSON_EXTRACT(CASE WHEN JSON_VALID(a.request) THEN a.request ELSE '{}' END, '$.metadata.subscription_enrollment') = JSON_EXTRACT(?, '$')))
                AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
                AND NOT EXISTS (SELECT 1 FROM subscription s WHERE s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id)
              ORDER BY a.updated_at, a.id LIMIT 5",
-            [Support\Timestamps::now(-300)],
+            [self::CONSENT_VERSION, '"1"', Support\Timestamps::now(-300)],
         );
         foreach ($ids as $id) {
             $this->trySubscriptionCreation($id);
@@ -678,6 +680,7 @@ final class PaymentService
 
             $original = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
             if ($attempt['subscription_request'] !== null) {
+                $this->attempts->update($id, []);
                 [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
                 if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
                     throw new \Payment_Exception('Subscription recovery credential context changed.', [], 409);
