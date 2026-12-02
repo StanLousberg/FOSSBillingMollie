@@ -11,10 +11,12 @@ use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Subscription;
 use Box\Mod\Invoice\Entity\Transaction;
+use Box\Mod\Invoice\Exception\RetryableCallbackException;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
 use Box\Mod\Order\Entity\Order;
 use FOSSBilling\Core\Doctrine\NamedLock;
+use FOSSBilling\Core\Period;
 use Mollie\Api\Resources\Payment;
 
 final class SubscriptionRenewal
@@ -36,18 +38,21 @@ final class SubscriptionRenewal
         $subscription = $em->getRepository(Subscription::class)->findOneBy(['sid' => $sid, 'payGateway' => $gateway]);
         $db = $em->getConnection();
         $attempt = $db->fetchAssociative('SELECT * FROM molliepayments_attempt WHERE subscription_id = ? AND gateway_id = ? AND environment = ?', [$sid, $gatewayId, $environment]);
+        $marker = ((array) $payment->metadata)['subscription_attempt'] ?? null;
+        if (!$attempt && $subscription === null && is_string($marker) && preg_match('/^[a-f0-9]{32}$/D', $marker)) {
+            $attempt = $db->fetchAssociative('SELECT * FROM molliepayments_attempt WHERE id = ? AND gateway_id = ? AND environment = ? AND subscription_id IS NULL', [$marker, $gatewayId, $environment]);
+        }
         $request = $attempt ? json_decode($attempt['subscription_request'] ?? 'null', true, 512, JSON_THROW_ON_ERROR) : null;
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
-        if (!$subscription instanceof Subscription || !$attempt || !is_array($request)
+        if (!$attempt || !is_array($request)
             || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null
             || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))
-            || $subscription->getRelType() !== 'invoice' || $subscription->getRelId() !== (int) $attempt['invoice_id']
-            || $subscription->getClientId() !== (int) $attempt['client_id']
             || $tx->getGateway()?->getId() !== $gatewayId
             || ($tx->getTxnId() !== null && $tx->getTxnId() !== $payment->id)
             || $payment->resource !== 'payment' || $sequence !== 'recurring' || $payment->mode !== $environment
             || $payment->customerId !== $request['customer'] || ($payment->profileId ?? null) !== $request['profile']
-            || $payment->mandateId !== $request['mandate']) {
+            || $payment->mandateId !== $request['mandate']
+            || ($attempt['subscription_id'] === null && array_diff_assoc($request['metadata'] ?? [], (array) $payment->metadata) !== [])) {
             throw new \Payment_Exception('Subscription payment does not match the saved Mollie authorization.', [], 409);
         }
         $attempt = AttemptRepository::normalize($attempt);
@@ -61,9 +66,9 @@ final class SubscriptionRenewal
             || $attempt['mandate_id'] !== $request['mandate']) {
             throw new \Payment_Exception('Subscription does not match the original first payment.', [], 409);
         }
-        $source = $em->find(Invoice::class, $subscription->getRelId());
-        $client = $em->find(Client::class, $subscription->getClientId());
-        if (!$source instanceof Invoice || $source->getClientId() !== $subscription->getClientId()
+        $source = $em->find(Invoice::class, (int) $attempt['invoice_id']);
+        $client = $em->find(Client::class, (int) $attempt['client_id']);
+        if (!$source instanceof Invoice || $source->getClientId() !== (int) $attempt['client_id']
             || !$client instanceof Client || $source->getStatus() !== Invoice::STATUS_PAID
             || $invoiceService->getOrderIdFromInvoice($source->getId()) !== (int) $attempt['subscription_order_id']) {
             throw new \Payment_Exception('Subscription source invoice could not be verified.', [], 409);
@@ -73,6 +78,14 @@ final class SubscriptionRenewal
         }
         if (!in_array($tx->getStatus(), [Transaction::STATUS_PROCESSING, Transaction::STATUS_PROCESSED], true) || $db->isTransactionActive()) {
             throw new \Payment_Exception('A committed native transaction claim is required.', [], 409);
+        }
+        if ($subscription === null && $attempt['subscription_terminated_at'] === null) {
+            throw new RetryableCallbackException('Mollie subscription registration is pending. Retry after subscription recovery.');
+        }
+        if (!$subscription instanceof Subscription || $subscription->getRelType() !== 'invoice'
+            || $subscription->getRelId() !== $source->getId() || $subscription->getClientId() !== $client->getId()
+            || $subscription->getPeriod() !== $authorized['recurring_orders'][0]['period']) {
+            throw new \Payment_Exception('Native subscription does not match the saved Mollie authorization.', [], 409);
         }
         $status = $payment->status instanceof \BackedEnum ? $payment->status->value : $payment->status;
         if ($status !== 'paid') {
@@ -123,10 +136,9 @@ final class SubscriptionRenewal
                         throw new \Payment_Exception('Subscription callback invoice conflicts with its source.', [], 409);
                     }
                     $target = null;
-                    // Mollie supplies payment creation time, but no original collection term for retries.
-                    // The frozen first date is the only term with no earlier Mollie collection.
                     if ($subscription->getStatus() === 'active' && $order instanceof Order && $order->getClientId() === $client->getId()
-                        && $order->getExpiresAt()?->format('Y-m-d') === $term && $term === $request['date']) {
+                        && $order->getExpiresAt()?->format('Y-m-d') === $term
+                        && $term === $this->nextCollectionTerm($tx, $subscription, $request['date'])) {
                         $prior = $invoiceService->getInvoiceItemRepository()->findPaidPendingRenewal($order->getId())?->getInvoice();
                         $linked = $order->getUnpaidInvoiceId() === null ? null : $em->find(Invoice::class, $order->getUnpaidInvoiceId());
                         foreach ([$prior, $linked] as $candidate) {
@@ -139,7 +151,7 @@ final class SubscriptionRenewal
                         if ($target === null) {
                             $target = $invoiceService->generateRenewalInvoiceForSubscriptionPayment($sid, $client->getId(), $gatewayId, $source->getId(), $tx->getId());
                             if ($em !== $this->di['em'] || !$em->isOpen()) {
-                                throw new \Box\Mod\Invoice\Exception\RetryableCallbackException('Retry subscription receipt on the recovered database connection.');
+                                throw new RetryableCallbackException('Retry subscription receipt on the recovered database connection.');
                             }
                         }
                     }
@@ -199,6 +211,27 @@ final class SubscriptionRenewal
         } finally {
             NamedLock::release($db, $lock);
         }
+    }
+
+    private function nextCollectionTerm(Transaction $tx, Subscription $subscription, string $firstDate): string
+    {
+        $db = $this->di['em']->getConnection();
+        $table = $db->quoteSingleIdentifier('transaction');
+        // Only a paid invoice backed by this schedule's native receipt advances its expected term.
+        $due = $db->fetchOne(
+            "SELECT MAX(i.due_at) FROM {$table} t
+             JOIN invoice i ON i.id = t.invoice_id
+             JOIN client_balance b ON b.gateway_transaction_id = t.id
+             WHERE t.gateway_id = ? AND t.s_id = ? AND t.original_invoice_id = ?
+               AND t.status = 'processed' AND t.txn_status = 'paid' AND i.status = 'paid'
+               AND i.client_id = ? AND b.client_id = ? AND b.gateway_receipt_key IS NOT NULL",
+            [$tx->getGateway()->getId(), $subscription->getSid(), $subscription->getRelId(), $subscription->getClientId(), $subscription->getClientId()],
+        );
+        if ($due === null || $due === false) {
+            return $firstDate;
+        }
+
+        return date('Y-m-d', (new Period($subscription->getPeriod()))->getExpirationTime((new \DateTimeImmutable($due))->getTimestamp()));
     }
 
     public function matchesTerm(Invoice $invoice, Order $order, Subscription $subscription, string $term): bool
