@@ -129,10 +129,10 @@ test('client template renders native filters CSRF and an unchecked explicit cons
         ->and($xpath->query('//label[@for="molliepayments-consent"]')->length)->toBe(1)
         ->and($xpath->query('//style | //*[@style] | //link[@rel="stylesheet"]')->length)->toBe(0)
         ->and($xpath->evaluate('normalize-space(//dl/dd[last()])'))->toBe('12.34 EUR including tax')
-        ->and($xpath->evaluate('normalize-space(//form[@id="molliepayments-oneoff"]//button)'))->toBe('Pay once')
+        ->and($xpath->evaluate('normalize-space(//form[@id="molliepayments-oneoff"]//button)'))->toBe('')
         ->and($xpath->evaluate('normalize-space(//form[@id="molliepayments-onboarding"]//button)'))->toBe('Authorize and pay')
         ->and($html)->toContain('form-check-input', 'role="status"', 'aria-live="polite"', 'buttons.forEach', 'if (busy) return', 'Recurring service', '/invoice/disposable');
-    foreach (['onboarding' => 'onboarding_start', 'oneoff' => 'checkout', 'verify' => 'onboarding_verify'] as $id => $action) {
+    foreach (['onboarding' => 'onboarding_start', 'verify' => 'onboarding_verify'] as $id => $action) {
         $form = '//form[@id="molliepayments-' . $id . '" and @method="post"]';
         expect($xpath->query($form)->length)->toBe(1)
             ->and($xpath->evaluate('string(' . $form . '/@action)'))->toBe(Tests\Helpers\container()['url']->link('api/client/molliepayments/' . $action))
@@ -190,7 +190,7 @@ test('client UI translates payment states and only offers appropriate actions', 
     expect($xpath->evaluate('normalize-space(//div[@role="status"])'))->toBe($message)
         ->and($html)->not->toContain('Onboarding status:', '>pending_mandate<', '>manual_review<')
         ->and($xpath->query('//form[@id="molliepayments-onboarding"]')->length)->toBe($pay ? 1 : 0)
-        ->and($xpath->query('//form[@id="molliepayments-oneoff"]')->length)->toBe($pay ? 1 : 0);
+        ->and($xpath->query('//form[@id="molliepayments-oneoff"]')->length)->toBe(0);
 })->with([
     ['pending_payment', false, 'A payment has already started. Please check the existing payment before continuing.'],
     ['paid', false, 'This invoice has been paid. No further payment is needed.'],
@@ -249,8 +249,8 @@ test('authorization markup stacks details on small screens and keeps only essent
         ->and($xpath->query('//*[contains(concat(" ",normalize-space(@class)," ")," alert ")]')->length)->toBe(0)
         ->and($xpath->query('//ol | //style | //*[@style]')->length)->toBe(0)
         ->and($html)->not->toContain('justify-content-center', 'text-center', 'How authorization works')
-        ->and($xpath->query('//div[contains(@class,"col-12") and contains(@class,"col-md-6")]/form')->length)->toBe(2)
-        ->and($xpath->query('//form[@id="molliepayments-oneoff"]//button[contains(@class,"btn-outline-secondary")]')->length)->toBe(1)
+        ->and($xpath->query('//div[contains(@class,"col-12") and contains(@class,"col-md-6")]/form')->length)->toBe(1)
+        ->and($xpath->query('//form[@id="molliepayments-oneoff"]//button[contains(@class,"btn-outline-secondary")]')->length)->toBe(0)
         ->and($xpath->query('//form[@id="molliepayments-onboarding"]//button[contains(@class,"btn-primary")]')->length)->toBe(1);
 });
 
@@ -280,7 +280,7 @@ test('rendered actions follow actual persisted payment state', function (string 
     $document = new DOMDocument();
     @$document->loadHTML(mollieRenderOnboarding($page));
     $xpath = new DOMXPath($document);
-    foreach (['onboarding' => $pay, 'oneoff' => $pay, 'resume' => $resume, 'verify' => $verify] as $action => $visible) {
+    foreach (['onboarding' => $pay, 'oneoff' => false, 'resume' => $resume, 'verify' => $verify] as $action => $visible) {
         expect($xpath->query('//form[@id="molliepayments-' . $action . '"]')->length)->toBe($visible ? 1 : 0);
     }
 })->with([
@@ -300,7 +300,7 @@ test('onboarding offers only actions allowed by the saved payment mode', functio
     expect($page['payment_mode'])->toBe($mode)
         ->and($xpath->query('//form[@id="molliepayments-onboarding"]')->length)->toBe($first ? 1 : 0)
         ->and($xpath->query('//input[@name="consent" and @required and not(@checked)]')->length)->toBe($first ? 1 : 0)
-        ->and($xpath->query('//form[@id="molliepayments-oneoff"]')->length)->toBe($oneoff ? 1 : 0)
+        ->and($xpath->query('//form[@id="molliepayments-oneoff"]')->length)->toBe(0)
         ->and($xpath->query('//style | //*[@style]')->length)->toBe(0);
 })->with([['both', true, true], ['one_time_only', false, true], ['recurring_only', true, false]]);
 

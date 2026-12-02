@@ -38,7 +38,7 @@ final class Service implements InjectionAwareInterface
         $configuration = clone $this->di['em']->getConfiguration();
         $configuration->setMetadataCache(new \Symfony\Component\Cache\Adapter\ArrayAdapter());
         $schemaManager = new \Doctrine\ORM\EntityManager($this->di['em']->getConnection(), $configuration);
-        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class]);
+        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class, Entity\SubscriptionDiscrepancy::class]);
 
         return true;
     }
@@ -95,6 +95,12 @@ final class Service implements InjectionAwareInterface
     public function payments(): PaymentService
     {
         return $this->paymentFactory !== null ? ($this->paymentFactory)($this->di) : new PaymentService($this->di);
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function checkSubscriptionInvoice(\Box\Mod\Invoice\Event\AfterAdminInvoiceIssueEvent $event): void
+    {
+        (new SubscriptionNotice($this->di))->issued($event->invoiceId);
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]

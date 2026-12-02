@@ -13,6 +13,9 @@ require_once __DIR__ . '/MultiOrderContext.php';
 
 function mollieSubscriptionProvider(object $ctx, ?Closure $onPost = null): void
 {
+    // Emulate the marker written only when the release gate eventually opens.
+    $ctx->payload['metadata']['subscription_enrollment'] = '1';
+    $ctx->db->update('molliepayments_attempt', ['request' => json_encode($ctx->payload, JSON_THROW_ON_ERROR)], ['id' => mollieAttempt($ctx)['id']]);
     $ctx->status = 'paid';
     $ctx->mutatePayment = static function (array $payment): array {
         $payment['method'] = 'creditcard';
@@ -66,10 +69,17 @@ function mollieSubscriptionResource(object $ctx): array
     return $ctx->changeSubscription === null ? $response : ($ctx->changeSubscription)($response);
 }
 
+function mollieSubscriptionDate(object $order, string $setter, string $date): DateTimeInterface
+{
+    $type = (new ReflectionMethod($order, $setter))->getParameters()[0]->getType();
+
+    return $type?->getName() === DateTime::class ? new DateTime($date) : new DateTimeImmutable($date);
+}
+
 function mollieSubscriptionActivate(object $ctx): void
 {
-    $ctx->order->setStatus('active')->setActivatedAt(new DateTimeImmutable())
-        ->setExpiresAt(new DateTimeImmutable('+1 month'));
+    $ctx->order->setStatus('active')->setActivatedAt(mollieSubscriptionDate($ctx->order, 'setActivatedAt', 'now'))
+        ->setExpiresAt(mollieSubscriptionDate($ctx->order, 'setExpiresAt', '+1 month'));
     $ctx->item->setStatus(InvoiceItem::STATUS_EXECUTED);
     $ctx->em->flush();
 }

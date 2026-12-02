@@ -81,7 +81,7 @@ test('missing or invalid mandate, unsafe date or changed context prevents creati
     match ($case) {
         'missing' => $ctx->mandateId = null,
         'invalid' => $ctx->mandateStatus = 'invalid',
-        'date' => $ctx->order->setExpiresAt(new DateTimeImmutable('+1 day')),
+        'date' => $ctx->order->setExpiresAt(mollieSubscriptionDate($ctx->order, 'setExpiresAt', 'yesterday')),
         'gateway' => $ctx->gateway->setGateway('Custom'),
         'mode' => $ctx->gateway->setTestMode(false),
         'currency' => $ctx->client->setCurrency('USD'),
@@ -155,3 +155,46 @@ test('a contradictory authenticated subscription is never registered', function 
     expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class)
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(0);
 })->with(['customer', 'environment', 'merchant', 'mandate', 'gateway', 'date', 'amount']);
+
+test('reserved recovery remembers the provider identity despite changed local and remote terms', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx, static function (): never {
+        throw new RuntimeException('fixture lost response');
+    });
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class);
+    $ctx->order->setPrice('20.00')->setStatus('canceled')
+        ->setExpiresAt(mollieSubscriptionDate($ctx->order, 'setExpiresAt', 'yesterday'));
+    $ctx->mandateStatus = 'invalid';
+    $ctx->em->flush();
+    $ctx->changeSubscription = static function (array $response): array {
+        $response['status'] = 'canceled';
+        $response['nextPaymentDate'] = null;
+        $response['amount']['value'] = '20.00';
+
+        return $response;
+    };
+
+    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'review')
+        ->and(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
+        ->and(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET', 'GET'])
+        ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(0);
+});
+
+test('historical first authorization never enrolls an order', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    $original = $ctx->payload;
+    mollieSubscriptionProvider($ctx);
+    $ctx->payload = $original;
+    $ctx->db->update('molliepayments_attempt', ['request' => json_encode($original, JSON_THROW_ON_ERROR)], ['id' => mollieAttempt($ctx)['id']]);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    mollieProvisionSubscription($ctx);
+
+    expect(mollieAttempt($ctx)['onboarding_status'])->toBe('ready')
+        ->and(mollieAttempt($ctx)['subscription_request'])->toBeNull()
+        ->and($ctx->subscriptionRequests)->toBeEmpty();
+});

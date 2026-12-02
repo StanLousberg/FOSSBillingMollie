@@ -47,9 +47,9 @@ class Payment_Adapter_MolliePayments extends Payment_AdapterAbstract
                 'payment_mode' => ['select', [
                     'label' => 'Payment mode',
                     'multiOptions' => [
-                        'both' => 'One-time payments and recurring authorization',
+                        'both' => 'Automatic onboarding and ordinary invoice payments',
                         'one_time_only' => 'One-time payments only',
-                        'recurring_only' => 'Recurring authorization only',
+                        'recurring_only' => 'Automatic onboarding only',
                     ],
                 ]],
                 'api_key' => ['password', [
