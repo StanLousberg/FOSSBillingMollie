@@ -113,7 +113,7 @@ final class SubscriptionRenewal
                 $term = $createdAt->format('Y-m-d');
                 if ($tx->getOriginalInvoiceId() !== null) {
                     $associatedTerm = $target?->getDueAt()?->format('Y-m-d');
-                    if ($tx->getOriginalInvoiceId() !== $source->getId() || $tx->getSId() !== $sid
+                    if ($tx->getOriginalInvoiceId() !== $source->getId() || $tx->getSId() !== $sid || $tx->getTxnId() !== $payment->id
                         || ($target !== null && (!$order instanceof Order || $associatedTerm === null
                             || $associatedTerm < $request['date'] || !$this->matchesTerm($target, $order, $subscription, $associatedTerm)))) {
                         throw new \Payment_Exception('Stored subscription receipt association conflicts.', [], 409);
@@ -123,8 +123,10 @@ final class SubscriptionRenewal
                         throw new \Payment_Exception('Subscription callback invoice conflicts with its source.', [], 409);
                     }
                     $target = null;
+                    // Mollie supplies payment creation time, but no original collection term for retries.
+                    // The frozen first date is the only term with no earlier Mollie collection.
                     if ($subscription->getStatus() === 'active' && $order instanceof Order && $order->getClientId() === $client->getId()
-                        && $order->getExpiresAt()?->format('Y-m-d') === $term && $term >= $request['date']) {
+                        && $order->getExpiresAt()?->format('Y-m-d') === $term && $term === $request['date']) {
                         $prior = $invoiceService->getInvoiceItemRepository()->findPaidPendingRenewal($order->getId())?->getInvoice();
                         $linked = $order->getUnpaidInvoiceId() === null ? null : $em->find(Invoice::class, $order->getUnpaidInvoiceId());
                         foreach ([$prior, $linked] as $candidate) {
@@ -186,7 +188,7 @@ final class SubscriptionRenewal
                 }
                 $tx->setInvoice(null)->setTxnId($payment->id)->setTxnStatus('paid')
                     ->setStatus(Transaction::STATUS_PROCESSED)->setGatewayCompletionState(Transaction::GATEWAY_COMPLETION_DONE)
-                    ->setError(null)->setErrorCode(null);
+                    ->setNote('Duplicate delivery of an existing Mollie subscription receipt.')->setError(null)->setErrorCode(null);
                 $em->flush();
 
                 return;

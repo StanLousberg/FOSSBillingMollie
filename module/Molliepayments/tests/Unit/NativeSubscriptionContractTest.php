@@ -437,7 +437,7 @@ test('authenticated subscription callback records the native receipt once and pr
         'subscription_id' => 'sub_disposable',
         'subscription_order_id' => $ctx->order->getId(),
         'subscription_request' => json_encode(['customer' => 'cst_disposable', 'profile' => 'pfl_disposable',
-            'mandate' => 'mdt_disposable', 'date' => date('Y-m-d')], JSON_THROW_ON_ERROR),
+            'mandate' => 'mdt_disposable', 'date' => $case === 'ambiguous' ? date('Y-m-d', strtotime('-1 month')) : date('Y-m-d')], JSON_THROW_ON_ERROR),
     ], ['id' => $attempt['id']]);
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok([
         'resource' => 'payment', 'id' => 'tr_renewal', 'status' => $case === 'pending' ? 'pending' : 'paid', 'mode' => $case === 'environment' ? 'live' : 'test', 'sequenceType' => 'recurring',
@@ -457,7 +457,7 @@ test('authenticated subscription callback records the native receipt once and pr
         if ($case === 'independent') {
             $ctx->invoiceService->markAsPaid($prior, false);
         } elseif ($case === 'interrupted') {
-            $tx->setOriginalInvoiceId($ctx->invoice->getId())->setSId('sub_disposable')->setInvoice($prior);
+            $tx->setOriginalInvoiceId($ctx->invoice->getId())->setSId('sub_disposable')->setTxnId('tr_renewal')->setInvoice($prior);
             $ctx->order->setExpiresAt(new DateTimeImmutable('+1 month'));
             $ctx->em->flush();
         }
@@ -469,34 +469,54 @@ test('authenticated subscription callback records the native receipt once and pr
         return;
     }
     $paidEvents = 0;
-    $ctx->di['event_dispatcher']->addListener(AfterAdminInvoicePaymentReceivedEvent::class, static function () use (&$paidEvents): void {
+    $interruptCompletion = $case === 'completion';
+    $ctx->di['event_dispatcher']->addListener(AfterAdminInvoicePaymentReceivedEvent::class, static function () use (&$paidEvents, &$interruptCompletion): void {
+        if ($interruptCompletion) {
+            $interruptCompletion = false;
+            throw new RuntimeException('fixture interrupted native receipt completion');
+        }
         ++$paidEvents;
     });
-    $ctx->payments->processTransaction($tx->getId(), $data, $ctx->gateway->getId());
+    $tx->setStatus('received')->setIpn($data);
+    $ctx->em->flush();
+    if ($case === 'completion') {
+        expect(fn () => $ctx->transactionService->preProcessTransaction($tx))->toThrow(RuntimeException::class, 'fixture interrupted native receipt completion')
+            ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2);
+        $ctx->em = new Doctrine\ORM\EntityManager($ctx->db, $ctx->em->getConfiguration());
+        unset($ctx->di['em']);
+        $ctx->di['em'] = $ctx->em;
+        $ctx->invoiceService = new InvoiceService();
+        $ctx->invoiceService->setDi($ctx->di);
+        $ctx->services['invoice'] = $ctx->invoiceService;
+        $tx = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $tx->getId());
+        $ctx->invoice = $ctx->em->find(Invoice::class, $ctx->invoice->getId());
+        $ctx->gateway = $ctx->em->find(PayGateway::class, $ctx->gateway->getId());
+    } else {
+        $ctx->transactionService->preProcessTransaction($tx);
+    }
     if ($case === 'pending') {
         expect($tx->getStatus())->toBe('received')
             ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(1);
 
         return;
     }
-    $ctx->payments->processTransaction($tx->getId(), $data, $ctx->gateway->getId());
-
-    if ($case === 'matching') {
-        $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('processing');
+    if (in_array($case, ['matching', 'completion'], true)) {
+        $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('received')->setIpn($data);
         $ctx->em->persist($duplicate);
         $ctx->em->flush();
-        $ctx->payments->processTransaction($duplicate->getId(), $data, $ctx->gateway->getId());
+        $ctx->transactionService->preProcessTransaction($duplicate);
         expect($duplicate->getStatus())->toBe('processed')
             ->and($duplicate->getGatewayCompletionState())->toBe(Box\Mod\Invoice\Entity\Transaction::GATEWAY_COMPLETION_DONE)
             ->and($duplicate->getInvoice())->toBeNull();
     }
+    $ctx->transactionService->preProcessTransaction($tx);
 
     expect($tx->getOriginalInvoiceId())->toBe($ctx->invoice->getId())
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2)
-        ->and($tx->getInvoice()?->getStatus())->toBe(in_array($case, ['matching', 'existing', 'interrupted'], true) ? 'paid' : null)
-        ->and($paidEvents)->toBe(in_array($case, ['matching', 'existing', 'interrupted'], true) ? 1 : 0)
-        ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe($case === 'delayed' ? 1 : 2);
-})->with(['matching', 'delayed', 'short', 'pending', 'existing', 'independent', 'interrupted', 'subscription', 'profile', 'customer', 'environment']);
+        ->and($tx->getInvoice()?->getStatus())->toBe(in_array($case, ['matching', 'existing', 'interrupted', 'completion'], true) ? 'paid' : null)
+        ->and($paidEvents)->toBe(in_array($case, ['matching', 'existing', 'interrupted', 'completion'], true) ? 1 : 0)
+        ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe(in_array($case, ['delayed', 'ambiguous'], true) ? 1 : 2);
+})->with(['matching', 'delayed', 'ambiguous', 'short', 'pending', 'existing', 'independent', 'interrupted', 'completion', 'subscription', 'profile', 'customer', 'environment']);
 
 function mollieSubscriptionNoticeMail(object $ctx): EmailService
 {

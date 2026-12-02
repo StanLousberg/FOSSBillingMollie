@@ -30,7 +30,7 @@ require_once __DIR__ . '/Support.php';
 MollieClientFactory::bootSdk();
 
 /** Real disposable SQLite accounting tables and native services; no host DB is used. */
-function molliePaymentContext(string $environment = 'test', ?string $databasePath = null, bool $initialize = true, ?array $connectionParameters = null): object
+function molliePaymentContext(string $environment = 'test', ?string $databasePath = null, bool $initialize = true, ?array $connectionParameters = null, array $extraEntities = []): object
 {
     $ctx = new stdClass();
     $ctx->di = Tests\Helpers\container();
@@ -51,6 +51,7 @@ function molliePaymentContext(string $environment = 'test', ?string $databasePat
         $ctx->db->executeStatement('PRAGMA busy_timeout = 5000');
     }
     if ($initialize) {
+        $classes = [...$classes, ...$extraEntities];
         $metadata = array_map($ctx->em->getClassMetadata(...), $classes);
         if ($connectionParameters !== null) {
             // Include referenced host entities so MySQL can enforce real foreign keys.

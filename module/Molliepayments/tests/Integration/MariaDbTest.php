@@ -27,7 +27,14 @@ function mollieMariaContext(bool $initialize = true, ?int $invoiceId = null): ob
     if (($parameters['dbname'] ?? '') !== 'molliepayments_test' || ($parameters['driver'] ?? '') !== 'pdo_mysql') {
         throw new RuntimeException('Refusing to reset any database except the disposable molliepayments_test database.');
     }
-    $ctx = molliePaymentContext(initialize: $initialize, connectionParameters: $parameters);
+    $extraEntities = method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment') ? [
+        Box\Mod\Invoice\Entity\Tax::class,
+        Box\Mod\Invoice\Entity\GatewayChargeAttempt::class,
+        Box\Mod\Invoice\Entity\InvoiceCredit::class,
+        Box\Mod\Invoice\Entity\InvoiceCardCharge::class,
+        Box\Mod\Order\Entity\ClientOrderCancelRequest::class,
+    ] : [];
+    $ctx = molliePaymentContext(initialize: $initialize, connectionParameters: $parameters, extraEntities: $extraEntities);
     if ($invoiceId !== null) {
         $ctx->invoice = $ctx->em->find(Invoice::class, $invoiceId);
         $ctx->item = $ctx->em->getRepository(Box\Mod\Invoice\Entity\InvoiceItem::class)->findOneBy(['invoice' => $ctx->invoice]);
@@ -925,4 +932,69 @@ test('MariaDB independent subscription workers reserve one provider post and one
     } finally {
         unlink($requests);
     }
+});
+
+test('MariaDB independent native callback claims settle one Mollie renewal receipt', function (): void {
+    if (!method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment')) {
+        test()->markTestSkipped('Requires the native independently claimed gateway receipt contract.');
+    }
+    $ctx = mollieOnboarding(mollieMariaContext());
+    mollieFirst($ctx);
+    $ctx->status = 'paid';
+    mollieWebhook($ctx);
+    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable('today'));
+    $ctx->em->flush();
+    $ctx->services['invoice/subscription']->create($ctx->client, $ctx->gateway, [
+        'sid' => 'sub_disposable', 'status' => 'active', 'period' => '1M', 'amount' => '12.34', 'currency' => 'EUR',
+        'rel_type' => 'invoice', 'rel_id' => $ctx->invoice->getId(),
+    ]);
+    $ctx->db->update('molliepayments_attempt', [
+        'subscription_id' => 'sub_disposable', 'subscription_order_id' => $ctx->order->getId(),
+        'subscription_request' => json_encode(['customer' => 'cst_disposable', 'profile' => 'pfl_disposable',
+            'mandate' => 'mdt_disposable', 'date' => date('Y-m-d')], JSON_THROW_ON_ERROR),
+    ], ['id' => mollieAttempt($ctx)['id']]);
+    $transactions = [];
+    for ($i = 0; $i < 2; ++$i) {
+        $tx = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)
+            ->setStatus('received')->setIpn(['post' => ['id' => 'tr_renewal']]);
+        $ctx->em->persist($tx);
+        $ctx->em->flush();
+        $transactions[] = $tx->getId();
+    }
+    $ctx->db->close();
+
+    $worker = static function (int $id): void {
+        $child = mollieOnboarding(mollieMariaContext(false), false);
+        $child->di['period'] = $child->di->protect(static fn (string $code) => new FOSSBilling\Core\Period($code));
+        $child->services['system']->shouldReceive('getParamValue')->byDefault()->andReturnNull();
+        $child->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
+        $child->services['invoice/tax'] = new Box\Mod\Invoice\ServiceTax();
+        $child->services['invoice/tax']->setDi($child->di);
+        $items = Mockery::mock(Box\Mod\Invoice\ServiceInvoiceItem::class)->makePartial();
+        $items->setDi($child->di);
+        $items->shouldReceive('executeTask')->andReturn(true);
+        $child->services['invoice/invoiceitem'] = $items;
+        $child->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = MockResponse::ok([
+            'resource' => 'payment', 'id' => 'tr_renewal', 'status' => 'paid', 'mode' => 'test', 'sequenceType' => 'recurring',
+            'subscriptionId' => 'sub_disposable', 'profileId' => 'pfl_disposable', 'customerId' => 'cst_disposable',
+            'mandateId' => 'mdt_disposable', 'createdAt' => date(DATE_ATOM), 'paidAt' => date(DATE_ATOM),
+            'amount' => ['currency' => 'EUR', 'value' => '12.34'],
+        ]);
+        $tx = $child->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
+        $child->transactionService->preProcessTransaction($tx);
+        $child->transactionService->preProcessTransaction($tx);
+        $child->db->close();
+    };
+    mollieMariaWorkers(array_map(static fn (int $id) => static fn () => $worker($id), $transactions));
+
+    $check = mollieMariaContext(false);
+    expect((int) $check->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(2)
+        ->and((int) $check->db->fetchOne("SELECT COUNT(*) FROM invoice WHERE status = 'paid'"))->toBe(2);
+    $receipts = array_map(fn (int $id) => $check->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id), $transactions);
+    foreach ($receipts as $receipt) {
+        expect($receipt->getStatus())->toBe('processed')
+            ->and($receipt->getGatewayCompletionState())->toBe(Box\Mod\Invoice\Entity\Transaction::GATEWAY_COMPLETION_DONE);
+    }
+    expect(array_filter($receipts, static fn ($receipt) => $receipt->getInvoice() !== null))->toHaveCount(1);
+    $check->db->close();
 });
