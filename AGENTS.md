@@ -77,7 +77,10 @@ Legacy wallet columns and ledger history must be preserved by additive-only migr
 - **FOSSBilling** owns invoices, orders, renewals, service state and the authoritative accounting outcome.
 - **Mollie** owns payment processing and authoritative provider-side customers/mandates/payment state.
 - **MolliePayments** maps both systems safely and persists the minimal locally required state, authorization evidence and audit links.
-- Default approach for recurring billing is **invoice-driven**: FOSSBilling creates an invoice; an authorized Mollie recurring payment pays that invoice. Do not silently create Mollie Subscriptions or treat a Mollie mandate as a FOSSBilling Subscription.
+- **Mollie Subscriptions** are the approved architecture for future automatic collection. Mollie owns scheduling, recurring payment creation and retries. FOSSBilling owns renewal prices, tax, discounts, invoice issuance, accounting and service lifecycle.
+- Require fresh provider authorization and verified exact order coverage before future subscription creation. Group compatible recurring orders from the same authorized checkout only where native renewal, ownership, cancellation, payment exclusivity and communications are proven. Keep one-time items out of renewals.
+- Protect each covered term from competing payment and account credit for as long as Mollie may charge it. Later phases must compare finalized native invoice amount, currency, membership and term to an authenticated subscription schedule at issuance. See [Phase 1 contracts](docs/SUBSCRIPTIONS_PHASE_1.md).
+- Automatic subscription creation stays disabled through the Phase 1 review gate. Keep `supports_subscriptions=false` until the native integration is proven appropriate.
 - Local mandate management means synchronized metadata and administration workflows. It does **not** mean storing full bank account/card information or becoming the mandate's provider-side authority.
 
 ## Security-critical invariants

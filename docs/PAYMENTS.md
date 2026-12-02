@@ -1,5 +1,7 @@
 # One-time payments
 
+The approved future architecture uses Mollie Subscriptions for payment scheduling and retries, with FOSSBilling authoritative for renewal invoices and accounting. See the [Phase 1 contracts and review gate](SUBSCRIPTIONS_PHASE_1.md).
+
 MolliePayments implements one-time Mollie Checkout through FOSSBilling's native invoice gateway interface. It is a development integration, **not a production-ready release**. Automated tests use fake Mollie responses and disposable accounting databases. A real Mollie Test payment and public webhook must also be verified before deployment.
 
 Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. Automatic recurring collection, Mollie Subscriptions, refunds and chargeback accounting are not implemented. Subscription capability remains disabled.

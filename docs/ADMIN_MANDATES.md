@@ -44,7 +44,7 @@ There is **no safe standalone administrator initiation of replacement authorizat
 
 An administrator can guide the customer to an **already existing eligible unpaid invoice** and its ordinary MolliePayments authorization flow. If none exists, replacement authorization is unsupported until an appropriate native invoice/authorization contract is available. New consent applies only to the orders explicitly named by that flow. It does not transfer authorization for other orders. The old mandate is never automatically revoked and the newest mandate is never automatically chosen as a replacement.
 
-No administration action modifies the original payment request, consent snapshot, attempt settlement guard, transaction ledger, invoice or service state. Existing onboarding readiness remains historical evidence. Neither cached `valid` nor prior `ready` authorizes collection. Future invoice-driven collection (issue #10, not implemented here) must require fresh authenticated provider verification, applicable customer consent and rejection of invalid/missing mandates and outstanding/confirmed revocation markers. This release has no adapter-initiated recurring debit path.
+No administration action modifies the original payment request, consent snapshot, attempt settlement guard, transaction ledger, invoice or service state. Existing onboarding readiness remains historical evidence. Neither cached `valid` nor prior `ready` authorizes collection. Future Mollie Subscription creation under issue #10 must require fresh authenticated provider verification, applicable customer consent and rejection of invalid/missing mandates and outstanding/confirmed revocation markers. This release has no adapter-initiated recurring debit path.
 
 ## Storage and upgrade
 

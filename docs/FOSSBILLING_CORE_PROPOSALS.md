@@ -1,5 +1,7 @@
 # FOSSBilling core proposals
 
+Issue #10 Phase 1 reproduces the source-invoice ownership mismatch, payment initiation gaps and overdue reminder limitation on unmodified Core. Future generic extension points for exact subscription coverage, per-invoice payment exclusion and notification policy can be evaluated upstream. See the [Phase 1 contracts](SUBSCRIPTIONS_PHASE_1.md).
+
 These are proposals only. No core changes or alternative billing services are implemented in MolliePayments. Each capability would also benefit Stripe, PayPal, Adyen and other gateways.
 
 ## Partial account-credit allocation
