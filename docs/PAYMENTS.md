@@ -4,7 +4,7 @@ The approved future architecture uses Mollie Subscriptions for payment schedulin
 
 MolliePayments implements one-time Mollie Checkout through FOSSBilling's native invoice gateway interface. It is a development integration, **not a production-ready release**. Automated tests use fake Mollie responses and disposable accounting databases. A real Mollie Test payment and public webhook must also be verified before deployment.
 
-Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. Automatic recurring collection, Mollie Subscriptions, refunds and chargeback accounting are not implemented. Subscription capability remains disabled.
+Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. Mollie Subscription creation and native registration are implemented behind a disabled runtime gate. Recurring settlement, cancellation, refunds and chargeback accounting remain pending. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
 
 ## Enable and validate
 
@@ -127,7 +127,7 @@ After upgrading the module schema, a logged-in customer can open:
 https://YOUR-FOSSBILLING-HOST/molliepayments/onboarding/INVOICE_ID
 ```
 
-The native invoice `getHtml()` route presents this page to an authenticated invoice owner when at least one native order is recurring. Classification uses actual `Order::getPeriod()` and matching `InvoiceItem::TYPE_ORDER` relations, never product titles or fixed-total subscription eligibility. Multiple recurring orders may have different periods, and one-time orders may share the same invoice. Every referenced order must belong to the invoice owner, have status `pending_setup` or `active`, and not have `cancel_at_period_end=1` metadata. For a new checkout, unknown, foreign, canceled, suspended or contradictory components block the whole proposed scope rather than silently dropping an order. Existing accepted evidence and its per-order current applicability follow the separate lifecycle below.
+The native invoice `getHtml()` route presents the authorization page to an authenticated owner when one genuine recurring order owns the source invoice and meets native subscription terms. Mollie also checks supported interval, currency and matching recurring subtotal, and excludes promotions and checkout-only adjustments from this fixed-term foundation. Existing active subscriptions prevent another automatic authorization for that order. Historical onboarding can still display combined consent and verify previously accepted payments.
 
 Native cart setup rows (unlinked custom/service lines) and discount rows (custom, `unit=discount`, nonpositive price, referencing an order present on this invoice) are classified separately as one-time lines. Unlinked custom lines never grant recurring scope; custom rows with unknown references or periods fail closed. Add Funds invoices remain unsupported. Duplicate order references produce one authorization entry. `RecurringEligibility::classify()` returns recurring orders, one-time orders, one-time lines, invalid references and the count of distinct recurring periods. `scope()` grants authorization only for a nonempty recurring list without invalid references. Legacy v2/v3 use the original conservative single-order classifier only when a provider creation request must be replayed; historical verification uses their stored evidence.
 
@@ -172,7 +172,7 @@ Onboarding states are `pending_payment`, `payment_failed`, `pending_mandate`, `m
 
 The page's **Check existing payment and mandate** POST (`client/molliepayments/onboarding_verify`) checks an already settled attempt using its original processed native transaction and fresh provider GETs, without creating a transaction. An unsettled payment still uses the existing native claimed financial recovery path. Neither path creates another payment or mandate. Webhook redelivery and the existing CLI `reconcile.php` command also reverify onboarding without a browser session. A mandate outage or pending/invalid/missing mandate does not undo paid invoice accounting. A worker lease fences late mandate observations; a competing check can finish first, so repeat the read-only check if it is still pending.
 
-No recurring charges, Mollie Subscriptions, retry scheduler, revocation interface, refunds or chargebacks are added. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
+Runtime subscription creation stays disabled. Recurring callback settlement, retry communications, refunds and chargebacks are outside this phase. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
 
 
 ## Verified transaction invoice association
@@ -220,9 +220,9 @@ New consent uses `order-collection-v4`. The page shows the consent clause once b
 
 ## Payment modes and post-cart consent
 
-Native gateway `config[payment_mode]` controls new checkout: `both` offers Pay once and Authorize and pay; `one_time_only` permits only oneoff and bypasses onboarding; `recurring_only` requires explicit consent and at least one eligible recurring order. Mixed and multi-order invoices qualify. One-time-only/unsupported invoices and guests need another gateway in recurring-only mode. Policy checks occur before Customer creation, under the invoice lock and on resume. Existing verified money can still reconcile after policy changes.
+Native gateway `config[payment_mode]` controls new checkout: `both` offers Pay once and Authorize and pay; `one_time_only` permits only oneoff and bypasses onboarding; `recurring_only` requires explicit consent and exactly one eligible recurring order. Combined, mixed and otherwise unsupported invoices can use Pay once where allowed. They need another gateway in recurring-only mode, as do guests. Policy checks occur before Customer creation, under the invoice lock and on resume. Existing verified money can still reconcile after policy changes.
 
-The optional `consent_notice` now takes an owned native `invoice_id` or `invoice_hash` **after native cart completion**. It returns the exact recurring/one-time lists, periods, total, v4 text, digest and scope hash. A generic pre-cart v3 notice cannot authorize order IDs that do not yet exist. The theme presents this invoice-backed scope and obtains a new, initially unchecked acceptance before calling `cart_checkout`. Both paths preserve native identity, gateway and CSRF checks. No custom cart, invoice, scheduler or financial engine is added. See [the complete v4 contract and example](CUSTOM_CART_CHECKOUT.md).
+The optional `consent_notice` now takes an owned native `invoice_id` or `invoice_hash` **after native cart completion**. It returns the exact recurring/one-time lists, periods, total, v4 text, digest and scope hash. Use the returned `can_authorize` flag before offering the consent action. A generic pre-cart v3 notice cannot authorize order IDs that do not yet exist. The theme presents this invoice-backed scope and obtains a new, initially unchecked acceptance before calling `cart_checkout`. Both paths preserve native identity, gateway and CSRF checks. No custom cart, invoice, scheduler or financial engine is added. See [the complete v4 contract and example](CUSTOM_CART_CHECKOUT.md).
 
 
 

@@ -45,7 +45,7 @@ function mollieNativeSubscriptionContext(): object
         test()->markTestSkipped('This characterization requires the newer native subscription renewal and payment paths.');
     }
     $ctx = mollieOnboarding(molliePaymentContext());
-    (new SchemaTool($ctx->em))->createSchema(array_map($ctx->em->getClassMetadata(...), [Subscription::class, Tax::class, GatewayChargeAttempt::class, InvoiceCredit::class, InvoiceCardCharge::class, ClientOrderCancelRequest::class]));
+    (new SchemaTool($ctx->em))->createSchema(array_map($ctx->em->getClassMetadata(...), [Tax::class, GatewayChargeAttempt::class, InvoiceCredit::class, InvoiceCardCharge::class, ClientOrderCancelRequest::class]));
     $ctx->invoiceService = new InvoiceService();
     $ctx->invoiceService->setDi($ctx->di);
     $ctx->services['invoice'] = $ctx->invoiceService;
@@ -132,18 +132,21 @@ test('native merge keys separate differing renewal dates and currencies', functi
     expect($mergeKey->invoke($ctx->invoiceService, $other))->not->toBe($key);
 });
 
-test('native credit payment distinguishes subscription-marked invoices from an active source subscription', function (bool $marked): void {
+test('ordinary native renewals accept credit even while marked subscription renewals reject it', function (bool $marked): void {
     $ctx = mollieNativeSubscriptionContext();
     mollieNativeRegisterSubscription($ctx);
-    $ctx->item->setTask(InvoiceItem::TASK_RENEW);
-    if ($marked) {
-        $ctx->invoice->setSubscriptionPaymentDraft();
-    }
+    $ctx->invoice->setStatus('paid');
+    $ctx->order->setStatus('active');
+    $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
     $ctx->em->flush();
+    $renewal = $ctx->invoiceService->generateForOrder($ctx->order, subscriptionPayment: $marked);
+    $ctx->invoiceService->issueInvoice($renewal, ['use_credits' => false]);
     mollieCredit($ctx, '20.00');
 
-    expect($ctx->invoiceService->payInvoiceWithCredits($ctx->invoice))->toBe(!$marked)
-        ->and($ctx->invoice->getStatus())->toBe($marked ? 'unpaid' : 'paid');
+    expect($renewal->isSubscriptionPaymentDraft())->toBe($marked)
+        ->and($ctx->subscriptions->hasActiveSubscriptionForOrder($ctx->order))->toBeTrue()
+        ->and($ctx->invoiceService->payInvoiceWithCredits($renewal))->toBe(!$marked)
+        ->and($renewal->getStatus())->toBe($marked ? 'unpaid' : 'paid');
 })->with([true, false]);
 
 test('guest payment can still obtain competing payment instructions for a marked invoice assigned to Mollie', function (): void {
@@ -300,7 +303,7 @@ test('native order update exposes price and period changes without rewriting aut
         ->and(RecurringEligibility::applicability($ctx->em, $scope['recurring_orders'], $ctx->client->getId(), 'EUR')['applicable_orders'])->toBe([]);
 });
 
-test('native payment sends one paid confirmation when settlement is replayed', function (): void {
+test('native credit settlement sends one paid confirmation when replayed', function (): void {
     $ctx = mollieNativeSubscriptionContext();
     $ctx->di['event_dispatcher']->addListener(AfterAdminInvoicePaymentReceivedEvent::class, $ctx->invoiceService->sendPaidInvoiceEmail(...));
     $ctx->services['email'] = Mockery::mock();
@@ -343,8 +346,9 @@ test('staff offline receipt can settle an invoice that is still marked for subsc
 
 test('combined checkout authorization remains bound to the verified profile and mandate', function (string $mismatch): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx);
     mollieFirst($ctx);
+    mollieExtraOrder($ctx);
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     $ctx->mutatePayment = static function (array $payment) use ($mismatch): array {
         if ($mismatch === 'profile') {

@@ -1,4 +1,6 @@
-# Mollie Subscriptions Phase 1
+# Mollie Subscriptions native contract characterization
+
+This document records the pre-implementation characterization. Its proposed grouping and exclusivity requirements were superseded when issue #10 adopted native Stripe and PayPalEmail parity. See [subscription creation](SUBSCRIPTIONS_CREATION.md) for current scope and release gates.
 
 Issue [#10](https://github.com/StanLousberg/FOSSBillingMollie/issues/10) assigns scheduling, recurring payment creation and retries to Mollie. FOSSBilling remains authoritative for orders, renewal prices, taxes, discounts, invoices, accounting and service lifecycle. The adapter still advertises `supports_subscriptions=false`. The interval converter is isolated from checkout, and Phase 1 adds no provider lifecycle, schema or runtime subscription hooks.
 

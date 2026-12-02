@@ -698,13 +698,11 @@ test('MariaDB repeated cron reads add no transactions events or financial mutati
 
 require_once dirname(__DIR__) . '/MultiOrderContext.php';
 
-test('MariaDB concurrent mixed cart requests preserve one immutable multi-order authorization', function (): void {
+test('MariaDB concurrent eligible cart requests preserve one immutable authorization', function (): void {
     $ctx = mollieOnboarding(mollieMariaContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
-    mollieExtraOrder($ctx, null);
     $ctx->invoice->setGateway($ctx->gateway);
     $ctx->em->flush();
-    $ids = [(string) $ctx->order->getId(), (string) $annual->getId()];
+    $ids = [(string) $ctx->order->getId()];
     mollieResolveCustomer($ctx);
     $ctx->db->close();
     $job = static function (): void {
@@ -724,7 +722,7 @@ test('MariaDB concurrent mixed cart requests preserve one immutable multi-order 
     $row = mollieAttempt($check);
     $scope = json_decode($row['consent_scope'], true);
     expect(array_column($scope['scope']['recurring_orders'], 'order_id'))->toBe($ids)
-        ->and($scope['scope']['period_count'])->toBe(2)
+        ->and($scope['scope']['period_count'])->toBe(1)
         ->and((int) $check->db->fetchOne('SELECT COUNT(*) FROM molliepayments_attempt'))->toBe(1)
         ->and((int) $check->db->fetchOne('SELECT COUNT(*) FROM molliepayments_customer'))->toBe(1);
     $check->status = 'paid';
@@ -744,8 +742,9 @@ require_once dirname(__DIR__) . '/AuthorizationLifecycleContext.php';
 
 test('MariaDB historical mandate workers retain partial coverage without touching accounting', function (bool $allCanceled): void {
     $ctx = mollieOnboarding(mollieMariaContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
     $financial = mollieFinancialSnapshot($ctx);
@@ -782,8 +781,9 @@ test('MariaDB historical mandate workers retain partial coverage without touchin
 
 test('MariaDB paid callbacks settle once after price title and partial cancellation changes', function (): void {
     $ctx = mollieOnboarding(mollieMariaContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $evidence = mollieConsentEvidence($ctx);
     $ctx->order->setTitle('Activated recurring service')->setPrice('99.00')->setStatus(Box\Mod\Order\Entity\Order::STATUS_ACTIVE);
     $ctx->em->flush();
@@ -897,4 +897,32 @@ test('MariaDB customer lease fences late mandate workers and missing records rem
 
 test('MariaDB paginates customers and mandates independently within the gateway environment', function (): void {
     mollieCheckMandatePages(mollieAdminMandates(mollieOnboarding(mollieMariaContext())));
+});
+
+require_once dirname(__DIR__) . '/SubscriptionContext.php';
+
+test('MariaDB independent subscription workers reserve one provider post and one native registration', function (): void {
+    $ctx = mollieOnboarding(mollieMariaContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    $ctx->db->close();
+
+    $requests = tempnam(sys_get_temp_dir(), 'mp-subscription-posts-');
+    try {
+        $worker = static function () use ($requests): void {
+            $child = mollieOnboarding(mollieMariaContext(false), false);
+            mollieSubscriptionProvider($child, static fn () => file_put_contents($requests, "POST\n", FILE_APPEND | LOCK_EX));
+            mollieProvisionSubscription($child);
+            $child->db->close();
+        };
+        mollieMariaWorkers([$worker, $worker]);
+        $check = mollieMariaContext(false);
+        expect(file_get_contents($requests))->toBe("POST\n")
+            ->and(mollieAttempt($check)['subscription_id'])->toBe('sub_disposable')
+            ->and((int) $check->db->fetchOne('SELECT COUNT(*) FROM subscription'))->toBe(1);
+    } finally {
+        unlink($requests);
+    }
 });

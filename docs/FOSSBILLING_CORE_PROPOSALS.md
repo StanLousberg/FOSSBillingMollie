@@ -78,3 +78,5 @@ Historical Mollie consent is provider-specific immutable evidence, while native 
 ## Administrator mandate management (issue #9)
 
 See [Admin mandate management](ADMIN_MANDATES.md) for post-settlement registration, targeted verification, revocation reconciliation and customer consent requirements.
+
+Issue #10 now follows the native single-order subscription flow. The observed competing-payment and notice behavior remains part of the compatibility record. Subscription creation uses the native Subscription service and keeps only Mollie request recovery data on the existing attempt. See [subscription creation](SUBSCRIPTIONS_CREATION.md).

@@ -377,15 +377,16 @@ test('multi-order page separates intervals and one-time products with escaped ex
         ->and($xpath->evaluate('normalize-space(//dt[text()="Recurring products"]/following-sibling::dd[1])'))
         ->toContain($ctx->order->getTitle(), $annual->getTitle(), (new FOSSBilling\Core\Period('1M'))->getTitle(), (new FOSSBilling\Core\Period('1Y'))->getTitle())
         ->and($xpath->evaluate('normalize-space(//dt[text()="One-time products"]/following-sibling::dd[1])'))->toContain($once->getTitle(), 'Native setup fee')
-        ->and($xpath->evaluate('normalize-space(//label[@for="molliepayments-consent"])'))->not->toContain($once->getTitle(), 'Native setup fee')
-        ->and($xpath->query('//input[@name="scope_hash" and @value="' . $page['scope_hash'] . '"]')->length)->toBe(1);
+        ->and($xpath->query('//input[@name="scope_hash"]')->length)->toBe(0)
+        ->and($page['can_pay_once'])->toBeTrue();
 });
 
 test('historical Bootstrap page remains accessible and distinguishes partial or complete exclusion', function (string $change): void {
     require_once dirname(__DIR__) . '/AuthorizationLifecycleContext.php';
     $ctx = mollieOnboarding(molliePaymentContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
     $text = mollieAttempt($ctx)['consent_text'];

@@ -1,6 +1,6 @@
 # Custom cart consent and payment modes
 
-This optional integration keeps native FOSSBilling carts, orders, invoices and accounting. It requires a supported Core build, an authenticated invoice owner and exactly one configured MolliePayments gateway. One payment covers the whole invoice; authorization covers only its identified recurring orders. Automatic future collection remains disabled.
+This optional integration keeps native FOSSBilling carts, orders, invoices and accounting. It requires a supported Core build, an authenticated invoice owner and exactly one configured MolliePayments gateway. One payment covers the whole invoice; new authorization covers the single eligible recurring order. Automatic future collection remains disabled.
 
 ## Merchant configuration
 
@@ -10,11 +10,11 @@ Use **Payment Gateways → MolliePayments → Payment mode**, stored in native `
 | --- | --- | --- |
 | `both` (default) | Allowed | Explicit consent required |
 | `one_time_only` | Allowed; skips onboarding | Rejected |
-| `recurring_only` | Rejected | Consent and at least one eligible recurring order required |
+| `recurring_only` | Rejected | Consent and one eligible recurring order required |
 
 Keep **Enabled** and **Allow One Time Payments** enabled: a first payment pays an invoice, without enabling native gateway subscriptions. `supports_subscriptions` remains false. Invalid modes fail closed. A saved-mode change blocks conflicting retries/resume without rewriting authorization or blocking reconciliation of verified paid money.
 
-Monthly and yearly recurring orders can share an invoice with one-time products, setup fees and discounts. Every recurring component must qualify; unknown/foreign/canceled/mismatched order references cannot silently disappear from the consent. One-time-only invoices and guests cannot use recurring-only mode. Native free/credit-covered carts and other gateways remain Core responsibilities.
+Combined, mixed and otherwise ineligible invoices use Pay once where that mode permits it. Automatic-only invoices must pass native subscription eligibility for one genuine recurring order. Invalid order references cannot silently disappear from the consent. Guests cannot authorize automatic collection. Native free/credit-covered carts and other gateways remain Core responsibilities.
 
 ## V4 API contract
 
@@ -22,7 +22,7 @@ The old generic pre-cart v3 digest is no longer accepted for new payments. Nativ
 
 1. Submit native `client/cart/checkout` normally with its existing CSRF/session and gateway selection. Do not call `invoice/payment` yet. Retain the returned `invoice_hash` when an unpaid invoice exists. Never rerun native checkout after its invoice has been created.
 2. For the selected MolliePayments gateway, call authenticated `client/molliepayments/consent_notice` with `{invoice_hash: result.invoice_hash}` (or an owned numeric `invoice_id`). This read-only action creates no Customer/payment and requires no consent. It returns `invoice_id`, `invoice_hash`, `recurring_orders`, `one_time_orders`, `one_time_lines`, `period_count`, `amount`, `currency`, `payment_mode`, action/status flags, `consent_version`, `consent_text`, `consent_notice_text`, `consent_digest` and `scope_hash`.
-3. Display each recurring order's `order_id`, `order_title`, `period`, `period_title`, `recurring_amount` and `recurring_currency`. Renewal amounts exclude tax. Display one-time products/adjustments separately as excluded from authorization. Display the complete first payment including tax. Do not combine monthly and annual prices into one interval. Show `consent_notice_text` next to an initially unchecked checkbox and keep the displayed recurring list immediately above it. The stored full `consent_text` enumerates those same orders once for the audit record. Obtain a fresh explicit acceptance; do not reuse a pre-cart checkbox.
+3. Only display the consent action when `can_authorize` is true. When `can_pay_once` is true, the module page offers Pay once. Display each recurring order's `order_id`, `order_title`, `period`, `period_title`, `recurring_amount` and `recurring_currency`. Renewal amounts exclude tax. Display one-time products/adjustments separately as excluded from authorization. Display the complete first payment including tax. Do not combine monthly and annual prices into one interval. Show `consent_notice_text` next to an initially unchecked checkbox and keep the displayed recurring list immediately above it. The stored full `consent_text` enumerates those same orders once for the audit record. Obtain a fresh explicit acceptance; do not reuse a pre-cart checkbox.
 4. POST `client/molliepayments/cart_checkout` with `invoice_hash`, `consent: '1'` (or JSON `true`), the exact `consent_version`, `consent_digest`, `scope_hash` and native `CSRFToken`/session. Missing/malformed/stale values fail closed. The server checks ownership, saved unique gateway, payment mode, current order/line/price context and existing attempts. Browser-selected IDs, amount, environment or source cannot override them.
 5. The native envelope returns `{"result":{"checkout_url":"https://…"}}`. Navigate to that validated URL. Null means processing; open the invoice. Errors use the native `error` envelope and can have non-2xx status codes. Keep the invoice and offer recovery rather than automatically retrying either checkout.
 
@@ -76,7 +76,7 @@ async function continueMollieCart(result) {
 }
 ```
 
-A theme keeping confirmation inline must render the same returned lists and text, retain the server's digest/hash/version, then submit the following **only from the customer's checked confirmation action**. Capture the native CSRF token from the existing page/form; never create a replacement nonce. Disable buttons during submission and, after any uncertain response, require an invoice reload before another attempt.
+A theme keeping confirmation inline must render the same returned lists and text, retain the server's digest/hash/version, then submit the following **only when `can_authorize` is true and the customer confirms the checked action**. Capture the native CSRF token from the existing page/form; never create a replacement nonce. Disable buttons during submission and, after any uncertain response, require an invoice reload before another attempt.
 
 ```javascript
 const body = new URLSearchParams({

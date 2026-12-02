@@ -13,6 +13,7 @@ use Doctrine\ORM\Mapping as ORM;
 #[ORM\UniqueConstraint(name: 'mp_active_invoice', columns: ['active_invoice'])]
 #[ORM\UniqueConstraint(name: 'mp_provider_payment', columns: ['gateway_id', 'environment', 'payment_id'])]
 #[ORM\UniqueConstraint(name: 'mp_idempotency', columns: ['idempotency_key'])]
+#[ORM\UniqueConstraint(name: 'mp_subscription_order', columns: ['subscription_order_id'])]
 #[ORM\Index(name: 'mp_invoice', columns: ['invoice_id'])]
 class MolliePaymentAttempt
 {
@@ -99,4 +100,13 @@ class MolliePaymentAttempt
 
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     public ?\DateTimeImmutable $mandateVerifiedAt = null;
+
+    #[ORM\Column(type: 'integer', nullable: true)]
+    public ?int $subscriptionOrderId = null;
+
+    #[ORM\Column(type: 'text', nullable: true)]
+    public ?string $subscriptionRequest = null;
+
+    #[ORM\Column(length: 128, nullable: true)]
+    public ?string $subscriptionId = null;
 }

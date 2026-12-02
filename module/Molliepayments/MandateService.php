@@ -21,20 +21,20 @@ final class MandateService
     {
     }
 
-    public function verify(string $attemptId, Payment $payment, ?string $ownedLease = null): void
+    public function verify(string $attemptId, Payment $payment, ?string $ownedLease = null): bool
     {
         $attempts = new AttemptRepository($this->di['em']->getConnection());
         $attempt = $attempts->find($attemptId);
         if ($attempt['consent_version'] === null || $attempt['settled_transaction_id'] === null || !$payment->isPaid()) {
-            return;
+            return false;
         }
         $lease = $ownedLease ?? bin2hex(random_bytes(16));
         if ($ownedLease === null && !$attempts->acquire($attemptId, $lease)) {
-            return;
+            return false;
         }
         $attempt = $attempts->find($attemptId);
         if ($attempt['lease'] !== $lease || $attempt['lease_until'] === null || $attempt['lease_until'] < Support\Timestamps::now()) {
-            return;
+            return false;
         }
         $changes = ['onboarding_status' => 'pending_mandate', 'mandate_verified_at' => null];
         $category = 'pending';
@@ -137,6 +137,7 @@ final class MandateService
                             }
                             $changes['onboarding_status'] = 'ready';
                             $changes['mandate_verified_at'] = Support\Timestamps::now();
+                            $category = 'ready';
 
                             return;
                         }
@@ -164,12 +165,15 @@ final class MandateService
             $changes = ['onboarding_status' => 'manual_review', 'mandate_verified_at' => null];
             $category = 'verification_mismatch';
         } finally {
-            $attempts->connection->update(AttemptRepository::TABLE, $changes + ['updated_at' => Support\Timestamps::now()], ['id' => $attemptId, 'lease' => $lease]);
+            $saved = $attempts->connection->update(AttemptRepository::TABLE, $changes + ['updated_at' => Support\Timestamps::now()], ['id' => $attemptId, 'lease' => $lease]);
+            $owned = $saved === 1 || $attempts->find($attemptId)['lease'] === $lease;
             $attempts->release($attemptId, $lease);
             if ($changes['onboarding_status'] !== 'ready' || $category === 'provider_unavailable') {
                 $this->di['logger']->warning('MolliePayments mandate check: {category}; attempt {attempt_id}.', ['category' => $category, 'attempt_id' => $attemptId]);
             }
         }
+
+        return $owned && $category === 'ready';
     }
 
     private function assertMandate(Mandate $mandate, string $customer, string $environment, string $method): void

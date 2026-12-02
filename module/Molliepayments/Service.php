@@ -100,7 +100,9 @@ final class Service implements InjectionAwareInterface
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
     public function retryPendingMandates(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
     {
-        $this->payments()->retryPendingMandates();
+        $payments = $this->payments();
+        $payments->retryPendingMandates();
+        $payments->retrySubscriptionCreation();
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
