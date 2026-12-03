@@ -70,7 +70,7 @@ Activate MolliePayments under **Extensions** and add its gateway under **Payment
 ddev exec php src/modules/Molliepayments/bin/migrate.php /var/www/html/src
 ```
 
-The same migration adds the subscription creation and verified termination fields and unique order index to the existing attempt table, plus the module-owned discrepancy fingerprint table for native administrator mail deduplication. Creation defaults to disabled. See the [disposable Test preview](SUBSCRIPTIONS_CREATION.md#disposable-test-preview) for the opt-in configuration. The migration uses module-scoped, additive schema synchronization. It retains attempts, historical columns and financial records. Review the [legacy wallet transition](PAYMENTS.md#legacy-wallet-transition) before accepting payments on an installation with old reservation data; no automatic release or destructive cleanup is performed. Back up the database before upgrades.
+The same migration adds the subscription creation and verified termination fields and unique order index to the existing attempt table, plus the module-owned discrepancy fingerprint table for native administrator mail deduplication. See the [disposable Test setup](SUBSCRIPTIONS_CREATION.md#disposable-test-preview) for the native gateway flags and compatible Core contracts. The migration uses module-scoped, additive schema synchronization. It retains attempts, historical columns and financial records. Review the [legacy wallet transition](PAYMENTS.md#legacy-wallet-transition) before accepting payments on an installation with old reservation data; no automatic release or destructive cleanup is performed. Back up the database before upgrades.
 
 ## Credentials and connection test
 

@@ -103,9 +103,6 @@ final class PaymentService
             throw new \Payment_Exception('Exactly one MolliePayments gateway must be configured for onboarding.');
         }
         [$gateway, $environment, $key] = $this->gateway((int) $gateways[0]->getId());
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
-            throw new \Payment_Exception('MolliePayments is not enabled for one-time payments.');
-        }
         $this->assertPaymentMode($gateway, 'first');
         if (($active = $this->attempts->active($invoiceId)) !== null) {
             $this->assertCheckoutKind($active, 'first', (int) $gateway->getId(), $environment);
@@ -205,7 +202,7 @@ final class PaymentService
         }
         $mode = $this->paymentMode($gateway);
         $eligible = !$historical && $this->allowsSubscriptionContext($gateway) && $this->subscriptionTerms($invoice, $scope) !== null;
-        $enabled = $gateway->isEnabled() && $gateway->isAllowSingle();
+        $enabled = $gateway->isEnabled();
         if (!$historical && !$eligible && $mode === PaymentMode::RecurringOnly) {
             throw new \Payment_Exception('This invoice is ineligible for automatic collection. Choose another payment gateway.', [], 409);
         }
@@ -217,8 +214,8 @@ final class PaymentService
             'original_consent_version' => $historical && $proof ? $attempt['consent_version'] : null,
             'consent_accepted_at' => $historical && $proof ? Support\Timestamps::present($attempt['consent_accepted_at']) : null,
             'original_consent_text' => $historical && $proof ? $text : null, 'payment_mode' => $mode->value,
-            'collection_enabled' => $this->testSubscriptionEnrollment($gateway),
-            'can_authorize' => $canPay && $eligible && $enabled && $mode->allows('first'), 'can_pay_once' => !$historical && $enabled && $mode->allows('oneoff'),
+            'collection_enabled' => $eligible && ($context['test_subscription'] ?? false) === true,
+            'can_authorize' => $canPay && $eligible && $enabled && $mode->allows('first'), 'can_pay_once' => !$historical && $enabled && $gateway->isAllowSingle() && $mode->allows('oneoff'),
             'invoice_id' => $invoiceId, 'invoice_hash' => $invoice->getHash(), 'status' => $status,
             'amount' => $historical ? Amount::decimal(Amount::minor($attempt['amount'])) : Amount::fromHost($this->invoiceService()->getTotalWithTax($invoice)), 'currency' => $invoice->getCurrency(),
             'can_pay' => $canPay, 'can_resume' => $enabled && !$canPay && $attempt && $attempt['status'] === 'open' && $attempt['error'] === null && $status !== 'manual_review' && $attempt['payment_id'] !== null && $mode->allows($attempt['consent_version'] === null ? 'oneoff' : 'first'),
@@ -458,14 +455,17 @@ final class PaymentService
     }
 
     /** Native gateway entry: authenticated owners choose before any payment reservation. */
-    public function checkoutRoute(int $invoiceId, int $gatewayId): ?string
+    public function checkoutRoute(int $invoiceId, int $gatewayId, bool $subscription = true): ?string
     {
         $invoice = $this->invoice($invoiceId);
         $this->invoiceService()->checkInvoiceAuth($invoice, InvoiceOperation::PAYMENT);
         [$gateway] = $this->gateway($gatewayId);
         $mode = $this->paymentMode($gateway);
-        if ($mode === PaymentMode::OneTimeOnly) {
+        if (!$subscription || $mode === PaymentMode::OneTimeOnly) {
             return $this->checkout($invoiceId, $gatewayId);
+        }
+        if (\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout() && !$gateway->isTestMode() && $gateway->isAllowRecurrent()) {
+            throw new \Payment_Exception('Mollie automatic subscriptions are Test-mode only. Choose a one-time payment or another gateway.', [], 409);
         }
         $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
         $active = $this->attempts->active($invoiceId);
@@ -484,7 +484,7 @@ final class PaymentService
         if ($identity instanceof Client && (int) $identity->getId() === (int) $invoice->getClientId()) {
             [$gateway] = $this->gateway($gatewayId);
             $gateways = $this->di['em']->getRepository(PayGateway::class)->findBy(['gateway' => 'MolliePayments']);
-            if (count($gateways) !== 1 || !$gateway->isEnabled() || !$gateway->isAllowSingle()) {
+            if (count($gateways) !== 1 || !$gateway->isEnabled()) {
                 throw new \Payment_Exception('Exactly one enabled MolliePayments gateway is required for onboarding.');
             }
 
@@ -682,7 +682,7 @@ final class PaymentService
             return;
         }
 
-        $ids = $this->attempts->subscriptionCandidates(self::CONSENT_VERSION, $this->testSubscriptionPreview());
+        $ids = $this->attempts->subscriptionCandidates(self::CONSENT_VERSION, \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout());
         foreach ($ids as $id) {
             $this->trySubscriptionCreation($id);
         }
@@ -693,8 +693,21 @@ final class PaymentService
         try {
             $this->provisionSubscription($id, reconcile: true);
         } catch (\Throwable) {
-            $this->di['logger']->warning('MolliePayments subscription creation or registration requires review; attempt {attempt_id}.', ['attempt_id' => $id]);
+            $attempt = $this->attempts->find($id);
+            $reason = $attempt['subscription_id'] !== null
+                ? 'Provider ID saved. Verify the schedule and finish native registration.'
+                : ($attempt['subscription_request'] !== null
+                    ? 'Provider creation failed or its outcome is uncertain. Recover by authenticated reads before taking action.'
+                    : 'Creation preflight failed. Review native order, mandate and gateway settings.');
+            $this->subscriptionProgress($attempt, $reason);
         }
+    }
+
+    private function subscriptionProgress(array $attempt, string $reason): void
+    {
+        $this->di['logger']->info('MolliePayments subscription for invoice {invoice_id}, attempt {attempt_id}: {reason}', [
+            'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id'], 'reason' => $reason,
+        ]);
     }
 
     /** Test credentials only until callback settlement, cancellation and notices are validated. */
@@ -728,6 +741,8 @@ final class PaymentService
                 return;
             }
             if (($original['metadata']['subscription_enrollment'] ?? null) !== '1') {
+                $this->subscriptionProgress($attempt, 'Checkout recorded no subscription enrollment. Use a new eligible checkout with explicit consent.');
+
                 return;
             }
             $this->attempts->update($id, []);
@@ -738,6 +753,8 @@ final class PaymentService
             $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
             $terms = $this->subscriptionTerms($invoice, $scope);
             if ($terms === null) {
+                $this->subscriptionProgress($attempt, 'Native invoice or order is ineligible, or the order already has a subscription.');
+
                 return;
             }
             [$order] = $terms;
@@ -750,6 +767,14 @@ final class PaymentService
             }
             $request = $this->subscriptionRequest($invoice, $terms, $attempt);
             if ($request === null) {
+                $date = $order->getExpiresAt()?->format('Y-m-d');
+                $reason = match (true) {
+                    $order->getStatus() !== 'active', $order->getActivatedAt() === null => 'Native order activation is incomplete.',
+                    $date === null, $date <= date('Y-m-d') => 'The first collection date is missing or has elapsed. Review the native order expiry.',
+                    default => 'Check the native activation task and original invoice total.',
+                };
+                $this->subscriptionProgress($attempt, $reason);
+
                 return;
             }
             [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
@@ -757,6 +782,8 @@ final class PaymentService
                 throw new \Payment_Exception('Subscription credential context changed.', [], 409);
             }
             if ($reconcile && !$this->testSubscriptionEnrollment($gateway)) {
+                $this->subscriptionProgress($attempt, 'Automatic subscriptions are disabled for the saved gateway. Check Test mode and Allow subscriptions.');
+
                 return;
             }
             $this->assertPaymentMode($gateway, 'first');
@@ -766,6 +793,8 @@ final class PaymentService
             }
             try {
                 if (!$this->verifySettledMandate($attempt, $lease)) {
+                    $this->subscriptionProgress($attempt, 'Mandate verification is pending or the mandate is invalid.');
+
                     return;
                 }
             } finally {
@@ -777,6 +806,10 @@ final class PaymentService
                 $mandate = $mandates->write($mapping, $lease, fn () => $mandates->find($mapping['id'], $attempt['mandate_id']));
                 if ($mandate === null || $mandate['status'] !== 'valid' || $mandate['error'] !== null
                     || $mandate['revocation'] !== null || $mandate['method'] !== 'creditcard') {
+                    $this->subscriptionProgress($attempt, $mandate !== null && $mandate['method'] !== 'creditcard'
+                        ? 'The mandate payment method is unsupported. Test subscriptions require a card mandate.'
+                        : 'The saved card mandate is unavailable, invalid or revoked.');
+
                     return;
                 }
                 // Re-read native terms after the provider checks and before reserving a schedule.
@@ -890,10 +923,6 @@ final class PaymentService
         $invoice = $this->invoice($invoiceId);
         $this->invoiceService()->checkInvoiceAuth($invoice, InvoiceOperation::PAYMENT);
         [$gateway, $environment, $key] = $this->gateway($gatewayId);
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
-            throw new \Payment_Exception('MolliePayments is not enabled for one-time payments.');
-        }
-
         $this->assertPaymentMode($gateway, $customer === null ? 'oneoff' : 'first');
         if ($customer !== null && ((int) $customer['gateway_id'] !== $gatewayId || $customer['environment'] !== $environment
             || !hash_equals($customer['credential_fingerprint'], hash_hmac('sha256', $customer['id'], $key)))) {
@@ -1138,7 +1167,17 @@ final class PaymentService
             // Financial writes committed first. The host cron executes pending item tasks.
             $this->di['event_dispatcher']->dispatch(new AfterAdminInvoicePaymentReceivedEvent((int) $attempt['invoice_id']));
         }
-        (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
+        $ready = (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
+        if ($paidNow && $attempt['consent_version'] !== null && \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+            $enrolled = (json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR)['metadata']['subscription_enrollment'] ?? null) === '1';
+            if ($enrolled && $ready) {
+                $this->trySubscriptionCreation($attempt['id']);
+            } else {
+                $this->subscriptionProgress($attempt, $enrolled
+                    ? 'Mandate verification is pending or the mandate is invalid.'
+                    : 'Checkout recorded no subscription enrollment. Use a new eligible checkout with explicit consent.');
+            }
+        }
     }
 
     /** Caller holds invoice then attempt locks; attach only after authenticated payment verification. */
@@ -1464,34 +1503,30 @@ final class PaymentService
 
     private function allowsSubscriptionContext(PayGateway $gateway): bool
     {
-        return !\Payment_Adapter_MolliePayments::getConfig()['supports_subscriptions'] || $gateway->isTestMode();
-    }
-
-    private function testSubscriptionPreview(): bool
-    {
-        return getenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS') === '1'
-            && method_exists(\Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')
-            && method_exists(\Box\Mod\Invoice\Service::class, 'generateRenewalInvoiceForSubscriptionPayment')
-            && method_exists(\Box\Mod\Invoice\Service::class, 'recordGatewayPayment');
+        // Older hosts retain the explicit mandate-only flow.
+        return \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()
+            ? $this->testSubscriptionEnrollment($gateway)
+            : $gateway->isAllowSingle();
     }
 
     private function testSubscriptionEnrollment(PayGateway $gateway): bool
     {
-        return $this->testSubscriptionPreview() && $gateway->isTestMode() && !$gateway->isAllowRecurrent()
-            && $this->paymentMode($gateway) === PaymentMode::RecurringOnly;
+        return \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()
+            && $gateway->isEnabled() && $gateway->isTestMode() && $gateway->isAllowRecurrent()
+            && $this->paymentMode($gateway)->allows('first');
     }
 
     private function assertPaymentMode(PayGateway $gateway, string $sequence): void
     {
         $mode = $this->paymentMode($gateway);
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
+        if (!$gateway->isEnabled() || ($sequence === 'oneoff' && !$gateway->isAllowSingle())) {
             throw new \Payment_Exception('MolliePayments is not enabled for invoice payments.', [], 409);
-        }
-        if ($sequence === 'first' && !$this->allowsSubscriptionContext($gateway)) {
-            throw new \Payment_Exception('Automatic enrollment is unavailable for this gateway environment.', [], 409);
         }
         if (!$mode->allows($sequence)) {
             throw new \Payment_Exception($mode === PaymentMode::RecurringOnly ? 'MolliePayments requires sign-in and explicit authorization for one eligible recurring order. One-time-only and unsupported invoices need another payment gateway.' : 'Recurring authorization is disabled for MolliePayments. Choose Pay once or another payment gateway.', [], 409);
+        }
+        if ($sequence === 'first' && !$this->allowsSubscriptionContext($gateway)) {
+            throw new \Payment_Exception('Automatic enrollment is unavailable for this gateway environment.', [], 409);
         }
     }
 

@@ -12,7 +12,7 @@ test('one-time checkout is supported and recurring payments remain disabled', fu
     $config = Payment_Adapter_MolliePayments::getConfig();
 
     expect($config['supports_one_time_payments'])->toBeTrue();
-    expect($config['supports_subscriptions'])->toBeFalse();
+    expect($config['supports_subscriptions'])->toBe(Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout());
 });
 
 test('extension icon can be inlined without a public module asset request', function (): void {

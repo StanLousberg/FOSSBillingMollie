@@ -36,7 +36,7 @@ class Payment_Adapter_MolliePayments extends Payment_AdapterAbstract
     {
         return [
             'supports_one_time_payments' => true,
-            'supports_subscriptions' => false,
+            'supports_subscriptions' => self::supportsNativeSubscriptionCheckout(),
             'description' => 'Mollie Payments for FOSSBilling',
             'logo' => [
                 'logo' => 'MolliePayments/assets/mollie-icon.png',
@@ -66,12 +66,19 @@ class Payment_Adapter_MolliePayments extends Payment_AdapterAbstract
         ];
     }
 
+    public static function supportsNativeSubscriptionCheckout(): bool
+    {
+        return method_exists(Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')
+            && method_exists(Box\Mod\Invoice\Service::class, 'generateRenewalInvoiceForSubscriptionPayment')
+            && method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment');
+    }
+
     public function getHtml($api_admin, $invoice_id, $subscription): string
     {
-        if ($subscription || filter_var($invoice_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
-            throw new Payment_Exception('MolliePayments requires a valid one-time invoice payment.');
+        if (filter_var($invoice_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+            throw new Payment_Exception('MolliePayments requires a valid invoice.');
         }
-        $url = $this->payments()->checkoutRoute((int) $invoice_id, (int) $this->getParam('gateway_id'));
+        $url = $this->payments()->checkoutRoute((int) $invoice_id, (int) $this->getParam('gateway_id'), (bool) $subscription);
         if ($url === null) {
             return '<p>Mollie is processing this payment. Return to the invoice to check its current status.</p>';
         }

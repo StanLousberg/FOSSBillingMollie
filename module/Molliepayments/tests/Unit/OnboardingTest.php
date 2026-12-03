@@ -23,6 +23,13 @@ test('first checkout requires explicit owner consent before any provider activit
 })->with(['declined', 'guest', 'other_owner']);
 
 test('first payment commits consent and verified customer identity before its exact SDK POST', function (string $environment): void {
+    if ($environment === 'live' && Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        $ctx = mollieOnboarding(molliePaymentContext('live'));
+        expect(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class, 'unavailable')
+            ->and($ctx->requests)->toBeEmpty();
+
+        return;
+    }
     $ctx = mollieOnboarding(molliePaymentContext($environment));
     $response = $ctx->responses[CreatePaymentRequest::class];
     $ctx->responses[CreatePaymentRequest::class] = static function ($pending) use ($ctx, $response) {

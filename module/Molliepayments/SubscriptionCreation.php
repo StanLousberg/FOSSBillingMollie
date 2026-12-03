@@ -75,6 +75,12 @@ final class SubscriptionCreation
                 throw new \UnexpectedValueException();
             }
             $this->attempts->update($id, ['subscription_id' => $sid]);
+        } catch (\Mollie\Api\Exceptions\ApiException $error) {
+            $code = $error->getCode();
+            if ($code >= 400 && $code < 500 && !in_array($code, [408, 409, 425, 429], true)) {
+                $this->di['logger']->warning('Mollie rejected subscription creation or verification for attempt {attempt_id}. Review the Test gateway and saved enrollment.', ['attempt_id' => $id]);
+            }
+            throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
         } catch (\Throwable) {
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
         }
@@ -202,6 +208,7 @@ final class SubscriptionCreation
             'currency' => $request['currency'], 'amount' => $request['amount'],
             'rel_type' => 'invoice', 'rel_id' => (int) $attempt['invoice_id'],
         ]);
+        $this->di['logger']->info('MolliePayments subscription registered for invoice {invoice_id}, attempt {attempt_id}.', ['invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
     }
 
     private function recoverId(MollieApiClient $client, array $request): ?string

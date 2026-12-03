@@ -20,7 +20,7 @@ test('cart consent creates one invoice-backed first payment and persists its fix
     $ctx = mollieCartContext();
     $api = mollieClientApi($ctx, action: 'consent_notice');
     $notice = $api->consent_notice(['invoice_id' => $ctx->invoice->getId()]);
-    expect($notice['consent_text'])->toContain('Example Hosting', 'actual renewal invoices')
+    expect($notice['consent_text'])->toContain('Example Hosting', $notice['collection_enabled'] ? 'fixed card payments' : 'actual renewal invoices')
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty();
     $params = mollieCartParams($ctx) + ['gateway_id' => 999, 'client_id' => 999, 'amount' => '0.01', 'environment' => 'live', 'consent_source' => 'attacker'];
     $api = mollieClientApi($ctx, $params, action: 'cart_checkout');
@@ -84,14 +84,14 @@ test('cart consent rejects unsafe requests before any provider activity', functi
         $ctx->em->persist(clone $ctx->gateway);
     } elseif ($case === 'disabled') {
         $ctx->gateway->setEnabled(false);
-    } elseif ($case === 'allow_single') {
-        $ctx->gateway->setAllowSingle(false);
+    } elseif ($case === 'both_payment_types_disabled') {
+        $ctx->gateway->setAllowSingle(false)->setAllowRecurrent(false);
     }
     $ctx->em->flush();
     expect(fn () => $api->cart_checkout($params))->toThrow(Payment_Exception::class)
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty()
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_attempt'))->toBe(0);
-})->with(['csrf_missing', 'csrf_wrong', 'csrf_array', 'missing_consent', 'false_consent', 'array_consent', 'stale_version', 'array_version', 'missing_digest', 'tampered_digest', 'missing_hash', 'array_hash', 'unknown_hash', 'url_flag', 'get', 'guest', 'identity', 'owner', 'company', 'cookie', 'unselected_gateway', 'other_gateway', 'duplicate_gateway', 'disabled', 'allow_single']);
+})->with(['csrf_missing', 'csrf_wrong', 'csrf_array', 'missing_consent', 'false_consent', 'array_consent', 'stale_version', 'array_version', 'missing_digest', 'tampered_digest', 'missing_hash', 'array_hash', 'unknown_hash', 'url_flag', 'get', 'guest', 'identity', 'owner', 'company', 'cookie', 'unselected_gateway', 'other_gateway', 'duplicate_gateway', 'disabled', 'both_payment_types_disabled']);
 
 test('cart override never grants consent to unsupported invoice or recurring order scope', function (string $case, string $mode): void {
     $ctx = mollieCartContext();

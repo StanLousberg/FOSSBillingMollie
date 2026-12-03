@@ -172,7 +172,7 @@ Onboarding states are `pending_payment`, `payment_failed`, `pending_mandate`, `m
 
 The page's **Check existing payment and mandate** POST (`client/molliepayments/onboarding_verify`) checks an already settled attempt using its original processed native transaction and fresh provider GETs, without creating a transaction. An unsettled payment still uses the existing native claimed financial recovery path. Neither path creates another payment or mandate. Webhook redelivery and the existing CLI `reconcile.php` command also reverify onboarding without a browser session. A mandate outage or pending/invalid/missing mandate does not undo paid invoice accounting. A worker lease fences late mandate observations; a competing check can finish first, so repeat the read-only check if it is still pending.
 
-Runtime subscription creation is off by default and the disposable Test preview requires explicit host opt-in. Retry communications, refunds and chargebacks remain outside this phase. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
+Native **Allow subscriptions** enables creation on the saved Test gateway. Live subscription creation remains disabled. Retry communications, refunds and chargebacks remain outside this phase. Provider/browser validation evidence and remaining gaps are recorded separately in [VALIDATION.md](VALIDATION.md).
 
 
 ## Verified transaction invoice association

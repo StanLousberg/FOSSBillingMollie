@@ -217,7 +217,7 @@ test('authorization page retrieves the native company name and escapes it in con
     $ctx->services['system']->shouldReceive('getCompany')->once()->andReturn(['name' => 'Hosting & <Company>']);
     $page = $ctx->payments->onboarding($ctx->invoice->getId());
     expect($page['company_name'])->toBe('Hosting & <Company>')
-        ->and($page['consent_text'])->toContain('I authorize Hosting & <Company> to collect future renewal payments');
+        ->and($page['consent_text'])->toContain('I authorize Hosting & <Company> to collect');
     $html = mollieRenderOnboarding($page);
     expect($html)->toContain('Hosting &amp; &lt;Company&gt;')->not->toContain('<Company>');
 });

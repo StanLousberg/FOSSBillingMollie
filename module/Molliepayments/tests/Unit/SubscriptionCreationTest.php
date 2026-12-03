@@ -185,6 +185,7 @@ test('historical first authorization never enrolls an order', function (): void 
     $ctx = mollieOnboarding(molliePaymentContext());
     mollieFirst($ctx);
     $original = $ctx->payload;
+    unset($original['metadata']['subscription_enrollment']);
     mollieSubscriptionProvider($ctx);
     $ctx->payload = $original;
     $ctx->db->update('molliepayments_attempt', ['request' => json_encode($original, JSON_THROW_ON_ERROR)], ['id' => mollieAttempt($ctx)['id']]);
@@ -203,6 +204,9 @@ test('subscription cron selects fresh enrollment evidence before historical onbo
     $row = mollieAttempt($ctx);
     $repo = new Box\Mod\Molliepayments\Repository\AttemptRepository($ctx->db);
     $row['active_invoice'] = null;
+    $oldPayload = json_decode($row['request'], true, 512, JSON_THROW_ON_ERROR);
+    unset($oldPayload['metadata']['subscription_enrollment']);
+    $row['request'] = json_encode($oldPayload, JSON_THROW_ON_ERROR);
     $row['payment_id'] = null;
     $row['status'] = 'paid';
     $row['settled_transaction_id'] = 1;
@@ -328,49 +332,48 @@ test('cron cancels a recovered schedule for a canceled or deleted order without 
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(0);
 })->with([false, true]);
 
-test('the Test preview enrolls through the normal gateway and explicit consent', function (string $scope): void {
-    if (!method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment')) {
+test('native Test subscriptions enroll with fresh explicit consent', function (bool $allowSingle): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
         test()->markTestSkipped('Requires the native gateway receipt and cancellation contracts.');
     }
-    $previous = getenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS');
-    putenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS');
-    try {
-        $ctx = mollieOnboarding(molliePaymentContext($scope === 'live' ? 'live' : 'test'));
-        mollieSetPaymentMode($ctx, $scope === 'both' ? 'both' : 'recurring_only');
-        $ctx->gateway->setAllowRecurrent($scope === 'native_toggle');
-        $ctx->invoice->setGateway($ctx->gateway);
-        $ctx->em->flush();
-        $old = $ctx->payments->consentNotice($ctx->invoice->getId());
-        expect($old['collection_enabled'])->toBeFalse();
-        putenv('MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS=1');
-        $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
-        expect($adapter->getConfig()['supports_subscriptions'])->toBeFalse()
-            ->and($adapter->getHtml(null, $ctx->invoice->getId(), false))->toContain('/molliepayments/onboarding/');
-        $page = $ctx->payments->consentNotice($ctx->invoice->getId());
-        if ($scope !== 'eligible') {
-            expect($page['collection_enabled'])->toBeFalse();
-            mollieFirst($ctx);
-            expect($ctx->payload['metadata'])->not->toHaveKey('subscription_enrollment');
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieSetPaymentMode($ctx, 'both');
+    $ctx->gateway->setAllowSingle($allowSingle)->setAllowRecurrent(false);
+    $ctx->invoice->setGateway($ctx->gateway);
+    $ctx->em->flush();
+    $old = $ctx->payments->consentNotice($ctx->invoice->getId());
+    expect($old['collection_enabled'])->toBeFalse()->and($old['can_authorize'])->toBeFalse();
+    $ctx->gatewayService->update($ctx->gateway, ['allow_recurrent' => true]);
+    $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
+    expect($adapter->getConfig()['supports_subscriptions'])->toBeTrue()
+        ->and($adapter->getHtml(null, $ctx->invoice->getId(), true))->toContain('/molliepayments/onboarding/');
+    $page = $ctx->payments->consentNotice($ctx->invoice->getId());
+    expect($page['collection_enabled'])->toBeTrue()
+        ->and($page['consent_notice_text'])->toContain('fixed card payments');
+    expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $old['consent_digest'], $old['scope_hash']))->toThrow(Payment_Exception::class);
+    expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), false, $page['consent_digest'], $page['scope_hash']))->toThrow(Payment_Exception::class);
+    expect($ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $page['consent_digest'], $page['scope_hash']))->toContain('https://www.mollie.com/checkout/');
+    expect($ctx->payload['metadata']['subscription_enrollment'])->toBe('1')
+        ->and($ctx->payload['method'])->toBe('creditcard');
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => '2025-01-01 00:00:00'], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->payments->retrySubscriptionCreation();
+    $ctx->payments->retrySubscriptionCreation();
+    expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
+        ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1)
+        ->and(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET']);
+})->with([true, false]);
 
-            return;
-        }
-
-        expect($page['collection_enabled'])->toBeTrue()
-            ->and($page['can_pay_once'])->toBeFalse()
-            ->and($page['consent_notice_text'])->toContain('fixed card payments');
-        expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $old['consent_digest'], $old['scope_hash']))->toThrow(Payment_Exception::class);
-        expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), false, $page['consent_digest'], $page['scope_hash']))->toThrow(Payment_Exception::class);
-        expect($ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $page['consent_digest'], $page['scope_hash']))->toContain('https://www.mollie.com/checkout/');
-        expect($ctx->payload['metadata']['subscription_enrollment'])->toBe('1')
-            ->and($ctx->payload['method'])->toBe('creditcard');
-        mollieSubscriptionProvider($ctx);
-        mollieWebhook($ctx);
-        mollieSubscriptionActivate($ctx);
-        $ctx->db->update('molliepayments_attempt', ['updated_at' => '2025-01-01 00:00:00'], ['id' => mollieAttempt($ctx)['id']]);
-        $ctx->payments->retrySubscriptionCreation();
-        expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
-            ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
-    } finally {
-        putenv($previous === false ? 'MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS' : 'MOLLIEPAYMENTS_TEST_SUBSCRIPTIONS=' . $previous);
+test('Live subscription selection cannot start enrollment', function (): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        test()->markTestSkipped('Requires the native subscription checkout contract.');
     }
-})->with(['eligible', 'live', 'native_toggle', 'both']);
+    $ctx = mollieOnboarding(molliePaymentContext('live'));
+    $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
+    expect(fn () => $adapter->getHtml(null, $ctx->invoice->getId(), true))->toThrow(Payment_Exception::class, 'Test-mode only')
+        ->and(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class)
+        ->and($ctx->requests)->toBeEmpty();
+    expect($adapter->getHtml(null, $ctx->invoice->getId(), false))->toContain('https://www.mollie.com/checkout/');
+});
