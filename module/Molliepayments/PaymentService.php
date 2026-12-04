@@ -678,13 +678,14 @@ final class PaymentService
         }
     }
 
-    public function retrySubscriptionCreation(): void
+    public function retrySubscriptionCreation(?int $activatedOrderId = null): void
     {
-        if (!method_exists(\Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')) {
+        if ($this->attempts->connection->isTransactionActive()
+            || !method_exists(\Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')) {
             return;
         }
 
-        $ids = $this->attempts->subscriptionCandidates(self::CONSENT_VERSION, \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout());
+        $ids = $this->attempts->subscriptionCandidates(self::CONSENT_VERSION, \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout(), $activatedOrderId);
         foreach ($ids as $id) {
             $this->trySubscriptionCreation($id);
         }

@@ -51,9 +51,10 @@ final class AttemptRepository
         $this->connection->update(self::TABLE, $changes + ['updated_at' => Timestamps::now()], ['id' => $id]);
     }
 
-    public function subscriptionCandidates(string $consentVersion, bool $creationEnabled): array
+    public function subscriptionCandidates(string $consentVersion, bool $creationEnabled, ?int $activatedOrderId = null): array
     {
         $orderReference = $this->connection->getDatabasePlatform()->getConcatExpression("''", 'activated.id');
+        $orderId = $activatedOrderId ?? 0;
 
         return $this->connection->fetchFirstColumn(
             "SELECT a.id FROM molliepayments_attempt a
@@ -67,17 +68,18 @@ final class AttemptRepository
                     CASE WHEN EXISTS (
                         SELECT 1 FROM invoice_item item JOIN client_order activated ON item.rel_id = $orderReference
                         WHERE item.invoice_id = a.invoice_id AND item.type = 'order'
+                          AND (? = '0' OR activated.id = ?)
                           AND activated.status = 'active' AND activated.activated_at <= ?
                     ) AND NOT EXISTS (
                         SELECT 1 FROM invoice_item pending WHERE pending.invoice_id = a.invoice_id AND pending.type = 'order'
                           AND (pending.status IS NULL OR pending.status <> 'executed')
                     ) THEN 1 ELSE 0 END
-                    WHEN a.updated_at < ? THEN 1 ELSE 0 END) = 1
+                    WHEN ? = '0' AND a.updated_at < ? THEN 1 ELSE 0 END) = 1
                AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
              ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",
             // New enrollments use canonical json_encode output. Provisioning verifies the decoded marker.
             [$consentVersion, $creationEnabled ? '1' : '0', '%"subscription!_enrollment":"1"%',
-                self::SUBSCRIPTION_ACTIVATION_PENDING, date('Y-m-d H:i:s'), Timestamps::now(-300), Timestamps::now(-3600)],
+                self::SUBSCRIPTION_ACTIVATION_PENDING, $orderId, $orderId, date('Y-m-d H:i:s'), $orderId, Timestamps::now(-300), Timestamps::now(-3600)],
         );
     }
 

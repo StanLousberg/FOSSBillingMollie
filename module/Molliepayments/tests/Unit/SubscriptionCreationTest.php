@@ -114,9 +114,17 @@ test('native cron provisions as soon as both activation prerequisites are comple
     $ctx->di['period'] = $ctx->di->protect(static fn (string $period) => new FOSSBilling\Core\Period($period));
     $ctx->item->setTask(Box\Mod\Invoice\Entity\InvoiceItem::TASK_ACTIVATE);
     $product = $ctx->services['product']->findProductById((int) $ctx->order->getProductId());
-    $product->setSetup($activation === 'manual' ? Box\Mod\Product\Service::SETUP_MANUAL : Box\Mod\Product\Service::SETUP_AFTER_PAYMENT);
+    $product->setSetup(str_starts_with($activation, 'manual') ? Box\Mod\Product\Service::SETUP_MANUAL : Box\Mod\Product\Service::SETUP_AFTER_PAYMENT);
     $ctx->em->flush();
-    $ctx->di['event_dispatcher']->addListener(Box\Mod\Order\Event\AfterAdminOrderActivateEvent::class, function () use ($ctx): void {
+    $module = new Box\Mod\Molliepayments\Service(paymentFactory: fn () => $ctx->payments);
+    $module->setDi($ctx->di);
+    $ctx->di['event_dispatcher']->addListener(Box\Mod\Order\Event\AfterAdminOrderActivateEvent::class, $module->provisionActivatedSubscription(...));
+    $ctx->di['event_dispatcher']->addListener(Box\Mod\Order\Event\AfterAdminOrderActivateEvent::class, function () use ($ctx, $activation): void {
+        if ($activation === 'manual after task') {
+            expect($ctx->subscriptionRequests)->toHaveCount(2);
+
+            return;
+        }
         expect($ctx->item->getStatus())->not->toBe(Box\Mod\Invoice\Entity\InvoiceItem::STATUS_EXECUTED);
         $ctx->payments->retrySubscriptionCreation();
         expect($ctx->subscriptionRequests)->toBeEmpty();
@@ -137,6 +145,10 @@ test('native cron provisions as soon as both activation prerequisites are comple
         if ($activation === 'batch') {
             $ctx->db->update('invoice', ['paid_at' => '2025-01-01 00:00:00'], ['id' => $ctx->invoice->getId()]);
             $ctx->invoiceService->doBatchPaidInvoiceActivation();
+        } elseif ($activation === 'manual after task') {
+            $ctx->itemService->executeTask($ctx->item);
+            expect($ctx->subscriptionRequests)->toBeEmpty();
+            $orders->activateOrder($ctx->order);
         } else {
             $orders->activateOrder($ctx->order);
             $ctx->payments->retrySubscriptionCreation();
@@ -151,7 +163,7 @@ test('native cron provisions as soon as both activation prerequisites are comple
     expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET'])
         ->and(mollieAttempt($ctx)['error'])->toBeNull()
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
-})->with(['immediate', 'manual', 'batch']);
+})->with(['immediate', 'manual', 'manual after task', 'batch']);
 
 test('activation readiness does not bypass provider and mandate backoff', function (string $condition): void {
     if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {

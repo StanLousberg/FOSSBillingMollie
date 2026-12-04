@@ -110,6 +110,16 @@ final class Service implements InjectionAwareInterface
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function provisionActivatedSubscription(\Box\Mod\Order\Event\AfterAdminOrderActivateEvent $event): void
+    {
+        try {
+            $this->payments()->retrySubscriptionCreation($event->orderId);
+        } catch (\Throwable) {
+            $this->di['logger']->warning('MolliePayments subscription activation check deferred to cron for order {order_id}.', ['order_id' => $event->orderId]);
+        }
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
     public function retryPendingMandates(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
     {
         $payments = $this->payments();
