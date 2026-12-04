@@ -113,9 +113,11 @@ final class Service implements InjectionAwareInterface
     public function provisionActivatedSubscription(\Box\Mod\Order\Event\AfterAdminOrderActivateEvent $event): void
     {
         try {
-            $this->payments()->retrySubscriptionCreation($event->orderId);
-        } catch (\Throwable) {
-            $this->di['logger']->warning('MolliePayments subscription activation check deferred to cron for order {order_id}.', ['order_id' => $event->orderId]);
+            $this->payments()->provisionActivatedOrder($event->orderId);
+        } catch (\Throwable $error) {
+            $this->di['logger']->warning('MolliePayments subscription activation lookup failed for order {order_id}. {reason}', [
+                'order_id' => $event->orderId, 'reason' => $error::class,
+            ]);
         }
     }
 

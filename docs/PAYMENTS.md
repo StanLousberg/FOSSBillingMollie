@@ -71,7 +71,7 @@ This is an authenticated provider fetch, not an override. It cannot settle misma
 - **Verification mismatch:** stop and compare invoice/client/gateway/environment and provider metadata. Do not force paid status or clear the active slot.
 - **Verified paid / reconciliation required:** received money is preserved in the attempt and the failed native transaction. Check for an independent invoice payment, cancellation, allocation or currency change. Resolve through the host's accounting administration; this integration does not issue refunds or reassign money.
 - **Creation unresolved:** search the Mollie dashboard using the invoice description and attempt metadata. Reconcile a matching payment with the CLI above. Do not delete the attempt or blindly retry after the idempotency window. If no payment can be established, investigate with the provider before any audited manual database repair.
-- **Paid invoice but activation pending:** run/repair native FOSSBilling cron. Financial settlement does not run service-provisioning tasks under database locks.
+- **Paid invoice with activation pending:** follow the product’s native setup policy. A manual activation triggers subscription provisioning for eligible Test enrollments. Automatic setup may need Core’s paid-item batch and native worker. See [subscription provisioning](SUBSCRIPTIONS_CREATION.md).
 - **Missing schema:** run the module migration and verify the module-scoped schema contract. No core patches or root Composer changes are supported.
 
 ## DDEV with a public webhook tunnel

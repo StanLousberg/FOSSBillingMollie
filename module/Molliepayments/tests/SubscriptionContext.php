@@ -13,9 +13,22 @@ require_once __DIR__ . '/MultiOrderContext.php';
 
 function mollieSubscriptionProvider(object $ctx, ?Closure $onPost = null, string $firstMethod = 'creditcard', string $mandateMethod = 'creditcard'): void
 {
-    // Emulate the marker written only when the release gate eventually opens.
+    $attempt = mollieAttempt($ctx);
+    $consent = json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
+    if (!isset($consent['test_subscription'])) {
+        // Model the saved enrollment from a capable host in recovery tests on the older CI pin.
+        $consent['test_subscription'] = true;
+        $consent['text'] = (new ReflectionMethod($ctx->payments, 'consentText'))->invoke($ctx->payments, $consent['scope'], $attempt['consent_version'], true);
+        $ctx->payload['metadata']['scope_hash'] = hash('sha256', json_encode($consent, JSON_THROW_ON_ERROR));
+        $ctx->db->update('molliepayments_attempt', [
+            'consent_scope' => json_encode($consent, JSON_THROW_ON_ERROR),
+            'consent_text' => $consent['text'],
+        ], ['id' => $attempt['id']]);
+        $ctx->gateway->setAllowRecurrent(true);
+        $ctx->em->flush();
+    }
     $ctx->payload['metadata']['subscription_enrollment'] = '1';
-    $ctx->db->update('molliepayments_attempt', ['request' => json_encode($ctx->payload, JSON_THROW_ON_ERROR)], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->db->update('molliepayments_attempt', ['request' => json_encode($ctx->payload, JSON_THROW_ON_ERROR)], ['id' => $attempt['id']]);
     $ctx->status = 'paid';
     $ctx->mutatePayment = static function (array $payment) use ($firstMethod): array {
         $payment['method'] = $firstMethod;
@@ -86,6 +99,5 @@ function mollieSubscriptionActivate(object $ctx): void
 
 function mollieProvisionSubscription(object $ctx): void
 {
-    // Deliberately unreachable through runtime routes while capability is off.
-    (new ReflectionMethod($ctx->payments, 'provisionSubscription'))->invoke($ctx->payments, mollieAttempt($ctx)['id']);
+    $ctx->payments->provisionSubscription(mollieAttempt($ctx)['id']);
 }

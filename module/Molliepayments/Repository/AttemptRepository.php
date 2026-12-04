@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Box\Mod\Molliepayments\Repository;
 
+use Box\Mod\Invoice\Repository\InvoiceItemRepository;
 use Box\Mod\Molliepayments\Support\Timestamps;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
@@ -11,7 +12,6 @@ use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 final class AttemptRepository
 {
     public const TABLE = 'molliepayments_attempt';
-    public const SUBSCRIPTION_ACTIVATION_PENDING = 'subscription_activation_pending';
 
     public function __construct(public readonly Connection $connection)
     {
@@ -51,35 +51,38 @@ final class AttemptRepository
         $this->connection->update(self::TABLE, $changes + ['updated_at' => Timestamps::now()], ['id' => $id]);
     }
 
-    public function subscriptionCandidates(string $consentVersion, bool $creationEnabled, ?int $activatedOrderId = null): array
+    public function subscriptionAttemptsForOrder(int $orderId, string $consentVersion): array
     {
-        $orderReference = $this->connection->getDatabasePlatform()->getConcatExpression("''", 'activated.id');
-        $orderId = $activatedOrderId ?? 0;
+        $orderFilter = 'item.rel_id = :reference';
+        $parameters = ['reference' => (string) $orderId, 'consent' => $consentVersion, 'enrollment' => '%"subscription!_enrollment":"1"%'];
+        if (method_exists(InvoiceItemRepository::class, 'normalizedLegacyOrderReference')) {
+            $legacy = InvoiceItemRepository::normalizedLegacyOrderReference($this->connection, 'item.rel_id');
+            $reference = InvoiceItemRepository::orderIdAsReference($this->connection, ':reference');
+            $orderFilter = "(item.order_id = :order_id OR (item.order_id IS NULL AND $legacy = $reference))";
+            $parameters['order_id'] = $orderId;
+        }
 
+        return $this->connection->fetchFirstColumn(
+            "SELECT DISTINCT a.id FROM invoice_item item
+             JOIN molliepayments_attempt a ON a.invoice_id = item.invoice_id
+             WHERE item.type = 'order' AND $orderFilter AND a.environment = 'test'
+               AND a.consent_version = :consent AND a.subscription_terminated_at IS NULL
+               AND a.request LIKE :enrollment ESCAPE '!'",
+            $parameters,
+        );
+    }
+
+    public function subscriptionRecoveryCandidates(string $consentVersion): array
+    {
         return $this->connection->fetchFirstColumn(
             "SELECT a.id FROM molliepayments_attempt a
              LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
              LEFT JOIN client_order o ON o.id = a.subscription_order_id
              WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
-               AND (a.subscription_request IS NOT NULL OR (? = '1' AND a.onboarding_status = 'ready' AND a.request LIKE ? ESCAPE '!'
-                 AND EXISTS (SELECT 1 FROM invoice i WHERE i.id = a.invoice_id)))
-               AND a.settled_transaction_id IS NOT NULL
-               AND (CASE WHEN a.subscription_request IS NULL AND a.error = ? THEN
-                    CASE WHEN EXISTS (
-                        SELECT 1 FROM invoice_item item JOIN client_order activated ON item.rel_id = $orderReference
-                        WHERE item.invoice_id = a.invoice_id AND item.type = 'order'
-                          AND (? = '0' OR activated.id = ?)
-                          AND activated.status = 'active' AND activated.activated_at <= ?
-                    ) AND NOT EXISTS (
-                        SELECT 1 FROM invoice_item pending WHERE pending.invoice_id = a.invoice_id AND pending.type = 'order'
-                          AND (pending.status IS NULL OR pending.status <> 'executed')
-                    ) THEN 1 ELSE 0 END
-                    WHEN ? = '0' AND a.updated_at < ? THEN 1 ELSE 0 END) = 1
+               AND a.subscription_request IS NOT NULL AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
                AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
              ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",
-            // New enrollments use canonical json_encode output. Provisioning verifies the decoded marker.
-            [$consentVersion, $creationEnabled ? '1' : '0', '%"subscription!_enrollment":"1"%',
-                self::SUBSCRIPTION_ACTIVATION_PENDING, $orderId, $orderId, date('Y-m-d H:i:s'), $orderId, Timestamps::now(-300), Timestamps::now(-3600)],
+            [$consentVersion, Timestamps::now(-300), Timestamps::now(-3600)],
         );
     }
 

@@ -26,7 +26,7 @@ final class SubscriptionCreation
     {
     }
 
-    public function register(array $attempt, PayGateway $gateway, Order $order, array $mapping, MollieApiClient $client, array $request): void
+    public function register(array $attempt, PayGateway $gateway, Order $order, array $mapping, MollieApiClient $client, array $request, \Closure $recheck): void
     {
         if ($this->attempts->connection->isTransactionActive() || !$gateway->isTestMode() || $mapping['environment'] !== 'test') {
             throw new \Payment_Exception('Subscription creation requires a committed Test context.');
@@ -65,12 +65,14 @@ final class SubscriptionCreation
 
                 return;
             }
+            $recheck();
             // Consume the rejected state before I/O. A crash or uncertain reply stays read-only.
             $this->attempts->update($id, ['error' => null]);
         } else {
+            $recheck();
             // The native order reservation survives uncertain provider outcomes and other attempts.
             $reserved = $this->attempts->connection->executeStatement(
-                'UPDATE molliepayments_attempt SET subscription_order_id = ?, subscription_request = ? WHERE id = ? AND subscription_request IS NULL',
+                'UPDATE molliepayments_attempt SET subscription_order_id = ?, subscription_request = ?, error = NULL WHERE id = ? AND subscription_request IS NULL',
                 [$order->getId(), $encoded, $id],
             );
             if ($reserved !== 1) {
@@ -78,6 +80,8 @@ final class SubscriptionCreation
             }
         }
 
+        $context = ['order_id' => $order->getId(), 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $id];
+        $this->di['logger']->info('MolliePayments provider creation started for order {order_id}, invoice {invoice_id}, attempt {attempt_id}.', $context);
         $operation = 'POST';
         try {
             $client->setIdempotencyKey('subscription-mandate-' . $id);
@@ -117,18 +121,23 @@ final class SubscriptionCreation
                 default => 'See Mollie Dashboard or support for provider detail',
             };
             $requestId = $error->getResponse()->getPsrResponse()->getHeaderLine('X-Request-Id');
-            $this->di['logger']->warning('Mollie subscription {operation} for invoice {invoice_id}, attempt {attempt_id}: HTTP {status}, field {field}, {outcome}. {detail}. Request ID {request_id}. {action}', [
-                'operation' => $operation, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $id,
+            $this->di['logger']->warning('Mollie subscription {operation} for order {order_id}, invoice {invoice_id}, attempt {attempt_id}: HTTP {status}, field {field}, {outcome}. {detail}. Request ID {request_id}. {action}', [
+                'operation' => $operation, ...$context,
                 'status' => $code, 'field' => in_array($field, ['amount', 'amount.value', 'amount.currency', 'interval', 'description', 'startDate', 'method', 'mandateId', 'webhookUrl', 'profileId', 'testmode', 'metadata'], true) ? $field : 'unreported',
                 'detail' => $reason, 'request_id' => preg_match('/^(?:req_|request_|[a-f0-9]{8}-)[a-zA-Z0-9-]{8,80}$/D', $requestId) ? $requestId : 'unreported',
                 'outcome' => $rejected ? 'rejected' : 'requires verification',
                 'action' => $rejected ? 'Review the reported field and provider settings.' : 'Recover by authenticated reads.',
             ]);
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
-        } catch (\Throwable) {
+        } catch (\Throwable $error) {
+            $this->di['logger']->warning('Mollie subscription {operation} requires verification for order {order_id}, invoice {invoice_id}, attempt {attempt_id}. {reason}', [
+                'operation' => $operation, ...$context,
+                'reason' => $error instanceof \UnexpectedValueException ? 'The response did not match the saved subscription request.' : $error::class,
+            ]);
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
         }
 
+        $this->di['logger']->info('MolliePayments provider creation verified for order {order_id}, invoice {invoice_id}, attempt {attempt_id}.', $context);
         if ($this->orderEnded($order->getId())) {
             $this->cancelRemote($client, $request, $sid);
             $this->attempts->update($id, ['subscription_terminated_at' => Timestamps::now()]);
@@ -254,10 +263,10 @@ final class SubscriptionCreation
                 'rel_type' => 'invoice', 'rel_id' => (int) $attempt['invoice_id'],
             ]);
         } catch (\Throwable) {
-            $this->di['logger']->warning('MolliePayments native registration failed for invoice {invoice_id}, attempt {attempt_id}. Retry native cron to reconcile the saved provider subscription.', ['invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
+            $this->di['logger']->warning('MolliePayments native registration failed for order {order_id}, invoice {invoice_id}, attempt {attempt_id}. Recover the saved provider subscription.', ['order_id' => $attempt['subscription_order_id'] ?? $request['metadata']['order_id'] ?? null, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
             throw new \Payment_Exception('Native registration could not finish. Recover the saved Mollie subscription.', [], 409);
         }
-        $this->di['logger']->info('MolliePayments subscription registered for invoice {invoice_id}, attempt {attempt_id}.', ['invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
+        $this->di['logger']->info('MolliePayments native subscription registered for order {order_id}, invoice {invoice_id}, attempt {attempt_id}.', ['order_id' => $attempt['subscription_order_id'] ?? $request['metadata']['order_id'] ?? null, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
     }
 
     private function recoverId(MollieApiClient $client, array $request): ?string
