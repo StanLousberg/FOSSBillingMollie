@@ -57,7 +57,8 @@ final class AttemptRepository
              LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
              LEFT JOIN client_order o ON o.id = a.subscription_order_id
              WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
-               AND (a.subscription_request IS NOT NULL OR (? = '1' AND a.onboarding_status = 'ready' AND a.request LIKE ? ESCAPE '!'))
+               AND (a.subscription_request IS NOT NULL OR (? = '1' AND a.onboarding_status = 'ready' AND a.request LIKE ? ESCAPE '!'
+                 AND EXISTS (SELECT 1 FROM invoice i WHERE i.id = a.invoice_id)))
                AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
                AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
              ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",

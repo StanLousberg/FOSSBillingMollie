@@ -46,10 +46,15 @@ final class MandateService
                 throw new \UnexpectedValueException();
             }
             $method = $payment->method instanceof \BackedEnum ? $payment->method->value : $payment->method;
+            $consent = $attempt['consent_version'] === PaymentService::CONSENT_VERSION
+                ? json_decode($attempt['consent_scope'] ?? 'null', true, 512, JSON_THROW_ON_ERROR)
+                : null;
             $expected = match ($method) {
                 'creditcard' => 'creditcard', 'paypal' => 'paypal',
                 'ideal', 'bancontact', 'belfius', 'eps', 'kbc', 'paybybank' => 'directdebit',
-                default => throw new \UnexpectedValueException(),
+                default => ($consent['subscription_method_choice'] ?? false) === true && $method !== null
+                    ? null
+                    : throw new \UnexpectedValueException(),
             };
             $gateway = $this->di['em']->find(PayGateway::class, (int) $attempt['gateway_id']);
             $adapter = $this->di['mod_service']('Invoice', 'PayGateway')->getPaymentAdapter($gateway);
@@ -126,7 +131,7 @@ final class MandateService
                     $scoped = $client->send(new GetPaginatedMandateRequest($payload['customerId'], from: $mandateId, limit: 1, scopes: ['customer-not-present']));
                     foreach ($scoped as $candidate) {
                         if ($candidate->id === $mandateId) {
-                            $this->assertMandate($candidate, $payload['customerId'], $attempt['environment'], $expected);
+                            $this->assertMandate($candidate, $payload['customerId'], $attempt['environment'], $mandate->method);
                             unset($verifiedBeforeScopeCheck);
                             $snapshots->snapshot($mapping, $client, $mappingLease, $mandateId, null, $candidate, true);
                             if (!$candidate->isValid()) {
@@ -176,11 +181,12 @@ final class MandateService
         return $owned && $category === 'ready';
     }
 
-    private function assertMandate(Mandate $mandate, string $customer, string $environment, string $method): void
+    private function assertMandate(Mandate $mandate, string $customer, string $environment, ?string $method): void
     {
         $link = $mandate->_links->customer->href ?? null;
         if ($mandate->resource !== 'mandate' || !preg_match('/^mdt_[A-Za-z0-9]{1,124}$/D', $mandate->id)
-            || $mandate->mode !== $environment || $mandate->method !== $method
+            || $mandate->mode !== $environment || !in_array($mandate->method, ['creditcard', 'directdebit', 'paypal'], true)
+            || ($method !== null && $mandate->method !== $method)
             || ($mandate->customerId !== null && $mandate->customerId !== $customer)
             || ($mandate->customerId === null && $link !== 'https://api.mollie.com/v2/customers/' . $customer)
             || ($link !== null && $link !== 'https://api.mollie.com/v2/customers/' . $customer)

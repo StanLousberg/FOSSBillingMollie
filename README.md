@@ -14,7 +14,7 @@ MolliePayments owns provider communication and payment-attempt idempotency. FOSS
 
 Normal checkout offers the authorization page to an authenticated owner of a native-eligible single-order invoice. Combined, mixed and otherwise ineligible invoices can use **Pay once** where allowed. Automatic-only mode refuses them explicitly. A first payment pays the initial invoice and records consent for the exact order. Historical consent and verification remain available for earlier attempts.
 
-The recurring authorization page names your configured company and lists each recurring product and its current renewal price (after native renewal discounts, excluding tax) separately from the first invoice payment (including tax). The Test preview authorizes a fixed card charge equal to the first invoice total. FOSSBilling issues renewal invoices independently.
+The recurring authorization page names your configured company and lists each recurring product and its current renewal price (after native renewal discounts, excluding tax) separately from the first invoice payment (including tax). The Test preview authorizes a fixed charge equal to the first invoice total using the mandate established through Hosted Checkout. FOSSBilling issues renewal invoices independently.
 
 Gateway payment modes (`both`, `one_time_only`, `recurring_only`) are configured natively. Custom themes can submit explicit consent after native cart checkout and continue straight to Mollie; see the [theme integration contract and example](docs/CUSTOM_CART_CHECKOUT.md). Test enrollment follows the saved native gateway flags.
 

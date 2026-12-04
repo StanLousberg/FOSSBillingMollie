@@ -67,6 +67,7 @@ final class SubscriptionNotice
             $remote = $api->send(new GetSubscriptionRequest($request['customer'], $sid));
             if ($remote->resource !== 'subscription' || $remote->id !== $sid || $remote->customerId !== $request['customer']
                 || $remote->mode !== $environment || !$remote->isActive() || $remote->mandateId !== $request['mandate']
+                || (isset($request['method']) && $remote->method !== null && $remote->method !== $request['method'])
                 || ($remote->_links->profile->href ?? null) !== 'https://api.mollie.com/v2/profiles/' . $request['profile']
                 || ($remote->metadata->subscription_attempt ?? null) !== $attempt['id']
                 || $remote->interval !== $request['interval'] || $remote->nextPaymentDate !== $term) {

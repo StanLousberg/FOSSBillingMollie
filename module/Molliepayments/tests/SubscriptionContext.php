@@ -11,19 +11,19 @@ use Mollie\Api\Http\Requests\GetSubscriptionRequest;
 
 require_once __DIR__ . '/MultiOrderContext.php';
 
-function mollieSubscriptionProvider(object $ctx, ?Closure $onPost = null): void
+function mollieSubscriptionProvider(object $ctx, ?Closure $onPost = null, string $firstMethod = 'creditcard', string $mandateMethod = 'creditcard'): void
 {
     // Emulate the marker written only when the release gate eventually opens.
     $ctx->payload['metadata']['subscription_enrollment'] = '1';
     $ctx->db->update('molliepayments_attempt', ['request' => json_encode($ctx->payload, JSON_THROW_ON_ERROR)], ['id' => mollieAttempt($ctx)['id']]);
     $ctx->status = 'paid';
-    $ctx->mutatePayment = static function (array $payment): array {
-        $payment['method'] = 'creditcard';
+    $ctx->mutatePayment = static function (array $payment) use ($firstMethod): array {
+        $payment['method'] = $firstMethod;
 
         return $payment;
     };
-    $ctx->mutateMandate = static function (array $mandate): array {
-        $mandate['method'] = 'creditcard';
+    $ctx->mutateMandate = static function (array $mandate) use ($mandateMethod): array {
+        $mandate['method'] = $mandateMethod;
 
         return $mandate;
     };
@@ -59,7 +59,7 @@ function mollieSubscriptionResource(object $ctx): array
     $record = json_decode(mollieAttempt($ctx)['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
     $response = [
         'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => 'active', 'mode' => 'test',
-        'customerId' => $record['customer'], 'mandateId' => $record['mandate'], 'method' => 'creditcard',
+        'customerId' => $record['customer'], 'mandateId' => $record['mandate'], 'method' => null,
         'amount' => ['currency' => $record['currency'], 'value' => $record['amount']],
         'startDate' => $record['date'], 'nextPaymentDate' => $record['date'], 'interval' => $record['interval'],
         'description' => $record['description'], 'webhookUrl' => $record['webhook'], 'metadata' => $record['metadata'],

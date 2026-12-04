@@ -20,7 +20,7 @@ test('cart consent creates one invoice-backed first payment and persists its fix
     $ctx = mollieCartContext();
     $api = mollieClientApi($ctx, action: 'consent_notice');
     $notice = $api->consent_notice(['invoice_id' => $ctx->invoice->getId()]);
-    expect($notice['consent_text'])->toContain('Example Hosting', $notice['collection_enabled'] ? 'fixed card payments' : 'actual renewal invoices')
+    expect($notice['consent_text'])->toContain('Example Hosting', $notice['collection_enabled'] ? 'recurring payment authorization' : 'actual renewal invoices')
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty();
     $params = mollieCartParams($ctx) + ['gateway_id' => 999, 'client_id' => 999, 'amount' => '0.01', 'environment' => 'live', 'consent_source' => 'attacker'];
     $api = mollieClientApi($ctx, $params, action: 'cart_checkout');

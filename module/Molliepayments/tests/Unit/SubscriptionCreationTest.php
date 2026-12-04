@@ -49,13 +49,13 @@ test('settled first payment creates one exact future subscription and registers 
     expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET']);
     $post = $ctx->subscriptionRequests[0];
     $payload = json_decode((string) $post->getBody(), true);
-    expect($post->getHeaderLine('Idempotency-Key'))->toBe('subscription-' . mollieAttempt($ctx)['id'])
+    expect($post->getHeaderLine('Idempotency-Key'))->toBe('subscription-mandate-' . mollieAttempt($ctx)['id'])
         ->and($post->getUri()->getPath())->toEndWith('/customers/cst_disposable/subscriptions')
         ->and($payload['amount'])->toBe(['currency' => 'EUR', 'value' => '12.34'])
         ->and($payload['interval'])->toBe('1 month')
         ->and($payload['startDate'])->toBe($ctx->order->getExpiresAt()->format('Y-m-d'))
         ->and($payload['mandateId'])->toBe($ctx->mandateId)
-        ->and($payload['method'])->toBe('creditcard')
+        ->and($payload)->not->toHaveKey('method')
         ->and($payload['webhookUrl'])->toBe($ctx->gatewayService->getCallbackUrl($ctx->gateway, $ctx->invoice))
         ->and($payload)->not->toHaveKeys(['testmode', 'profileId']);
     $native = $ctx->em->getRepository(Subscription::class)->findOneBy([]);
@@ -72,7 +72,7 @@ test('settled first payment creates one exact future subscription and registers 
         ->and((int) $ctx->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(1);
 });
 
-test('missing or invalid mandate, unsafe date or changed context prevents creating a schedule', function (string $case): void {
+test('an unusable mandate, unsafe date or changed context prevents creating a schedule', function (string $case): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     mollieFirst($ctx);
     mollieSubscriptionProvider($ctx);
@@ -80,7 +80,9 @@ test('missing or invalid mandate, unsafe date or changed context prevents creati
     mollieSubscriptionActivate($ctx);
     match ($case) {
         'missing' => $ctx->mandateId = null,
+        'pending' => $ctx->mandateStatus = 'pending',
         'invalid' => $ctx->mandateStatus = 'invalid',
+        'unsupported' => $ctx->mutateMandate = static fn (array $mandate): array => array_replace($mandate, ['method' => 'banktransfer']),
         'date' => $ctx->order->setExpiresAt(mollieSubscriptionDate($ctx->order, 'setExpiresAt', 'yesterday')),
         'gateway' => $ctx->gateway->setGateway('Custom'),
         'mode' => $ctx->gateway->setTestMode(false),
@@ -93,9 +95,9 @@ test('missing or invalid mandate, unsafe date or changed context prevents creati
         mollieProvisionSubscription($ctx);
     }
     expect($ctx->subscriptionRequests)->toBeEmpty()->and(mollieAttempt($ctx)['subscription_request'])->toBeNull();
-})->with(['missing', 'invalid', 'date', 'gateway', 'mode', 'currency']);
+})->with(['missing', 'pending', 'invalid', 'unsupported', 'date', 'gateway', 'mode', 'currency']);
 
-test('a lost subscription response is recovered via authenticated list and get without a second post', function (): void {
+test('a lost subscription response permits authenticated recovery without a second post', function (bool $found): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     mollieFirst($ctx);
     mollieSubscriptionProvider($ctx, static function (): never {
@@ -105,11 +107,23 @@ test('a lost subscription response is recovered via authenticated list and get w
     mollieSubscriptionActivate($ctx);
     expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'Reconcile the saved creation request');
     expect(mollieAttempt($ctx)['subscription_id'])->toBeNull();
+    if (!$found) {
+        $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest::class] = static fn ($pending) => Mollie\Api\Fake\MockResponse::ok([
+            'count' => 0, '_embedded' => ['subscriptions' => []],
+            '_links' => ['self' => ['href' => (string) $pending->createPsrRequest()->getUri()]],
+        ]);
+        expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'requires review')
+            ->and(mollieAttempt($ctx)['error'])->toBeNull()
+            ->and($ctx->subscriptionRequests)->toHaveCount(1)
+            ->and(mollieAttempt($ctx)['subscription_id'])->toBeNull();
+
+        return;
+    }
     mollieProvisionSubscription($ctx);
     expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET', 'GET'])
         ->and(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
-});
+})->with([true, false]);
 
 test('provider success survives interrupted native subscription registration', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
@@ -123,7 +137,7 @@ test('provider success survives interrupted native subscription registration', f
     $failing->setDi($ctx->di);
     $failing->shouldReceive('create')->once()->andThrow(new RuntimeException('Fixture registration interrupted'));
     $ctx->services['invoice/subscription'] = $failing;
-    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(RuntimeException::class, 'Fixture registration interrupted');
+    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'Native registration could not finish');
     expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable');
     $ctx->services['invoice/subscription'] = $service;
 
@@ -332,7 +346,7 @@ test('cron cancels a recovered schedule for a canceled or deleted order without 
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(0);
 })->with([false, true]);
 
-test('native Test subscriptions enroll with fresh explicit consent', function (bool $allowSingle): void {
+test('native Test subscriptions enroll with fresh explicit consent', function (bool $allowSingle, string $firstMethod, string $mandateMethod): void {
     if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
         test()->markTestSkipped('Requires the native gateway receipt and cancellation contracts.');
     }
@@ -349,13 +363,13 @@ test('native Test subscriptions enroll with fresh explicit consent', function (b
         ->and($adapter->getHtml(null, $ctx->invoice->getId(), true))->toContain('/molliepayments/onboarding/');
     $page = $ctx->payments->consentNotice($ctx->invoice->getId());
     expect($page['collection_enabled'])->toBeTrue()
-        ->and($page['consent_notice_text'])->toContain('fixed card payments');
+        ->and($page['consent_notice_text'])->toContain('recurring payment authorization');
     expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $old['consent_digest'], $old['scope_hash']))->toThrow(Payment_Exception::class);
     expect(fn () => $ctx->payments->cartCheckout($ctx->invoice->getHash(), false, $page['consent_digest'], $page['scope_hash']))->toThrow(Payment_Exception::class);
     expect($ctx->payments->cartCheckout($ctx->invoice->getHash(), true, $page['consent_digest'], $page['scope_hash']))->toContain('https://www.mollie.com/checkout/');
     expect($ctx->payload['metadata']['subscription_enrollment'])->toBe('1')
-        ->and($ctx->payload['method'])->toBe('creditcard');
-    mollieSubscriptionProvider($ctx);
+        ->and($ctx->payload)->not->toHaveKey('method');
+    mollieSubscriptionProvider($ctx, firstMethod: $firstMethod, mandateMethod: $mandateMethod);
     mollieWebhook($ctx);
     mollieSubscriptionActivate($ctx);
     $ctx->db->update('molliepayments_attempt', ['updated_at' => '2025-01-01 00:00:00'], ['id' => mollieAttempt($ctx)['id']]);
@@ -363,8 +377,9 @@ test('native Test subscriptions enroll with fresh explicit consent', function (b
     $ctx->payments->retrySubscriptionCreation();
     expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1)
+        ->and(json_decode(mollieAttempt($ctx)['subscription_request'], true)['method'])->toBe($mandateMethod)
         ->and(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET']);
-})->with([true, false]);
+})->with([[true, 'creditcard', 'creditcard'], [false, 'ideal', 'directdebit'], [true, 'paypal', 'paypal'], [true, 'applepay', 'creditcard']]);
 
 test('Live subscription selection cannot start enrollment', function (): void {
     if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
@@ -376,4 +391,56 @@ test('Live subscription selection cannot start enrollment', function (): void {
         ->and(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class)
         ->and($ctx->requests)->toBeEmpty();
     expect($adapter->getHtml(null, $ctx->invoice->getId(), false))->toContain('https://www.mollie.com/checkout/');
+});
+
+test('definite rejection preserves the reservation and permits an authenticated retry', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    $class = Mollie\Api\Http\Requests\CreateSubscriptionRequest::class;
+    $accepted = $ctx->responses[$class];
+    $ctx->responses[$class] = Mollie\Api\Fake\MockResponse::error(422, 'Unprocessable Entity', 'The method and mandateId parameters are mutually exclusive.');
+    expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class);
+    $before = mollieAttempt($ctx);
+    expect($before['error'])->toBe('subscription_rejected')
+        ->and($before['subscription_order_id'])->toBe($ctx->order->getId())
+        ->and($before['subscription_id'])->toBeNull();
+
+    $ctx->responses[$class] = $accepted;
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest::class] = static fn ($pending) => Mollie\Api\Fake\MockResponse::ok([
+        'count' => 0, '_embedded' => ['subscriptions' => []],
+        '_links' => ['self' => ['href' => (string) $pending->createPsrRequest()->getUri()]],
+    ]);
+    mollieProvisionSubscription($ctx);
+    mollieProvisionSubscription($ctx);
+    $after = mollieAttempt($ctx);
+    expect($after['subscription_request'])->toBe($before['subscription_request'])
+        ->and($after['consent_scope'])->toBe($before['consent_scope'])
+        ->and($after['subscription_id'])->toBe('sub_disposable')
+        ->and($after['error'])->toBeNull()
+        ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
+});
+
+test('historical fixed-card consent cannot enroll a direct debit mandate', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    $before = mollieAttempt($ctx);
+    $scope = json_decode($before['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
+    unset($scope['subscription_method_choice']);
+    $scope['test_subscription'] = true;
+    $orderText = explode('. I authorize ', $scope['text'], 2)[0];
+    $scope['text'] = $orderText . '. I authorize Example Hosting to collect fixed card payments through Mollie for future renewals of the listed order at the stated interval. Each scheduled charge equals this invoice total.';
+    $ctx->payload['method'] = 'creditcard';
+    $snapshot = json_encode($scope, JSON_THROW_ON_ERROR);
+    $ctx->payload['metadata']['scope_hash'] = hash('sha256', $snapshot);
+    $ctx->db->update('molliepayments_attempt', ['consent_scope' => $snapshot, 'consent_text' => $scope['text']], ['id' => $before['id']]);
+    mollieSubscriptionProvider($ctx, firstMethod: 'ideal', mandateMethod: 'directdebit');
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    mollieProvisionSubscription($ctx);
+    expect(mollieAttempt($ctx)['subscription_request'])->toBeNull()
+        ->and(mollieAttempt($ctx)['consent_scope'])->toBe($snapshot)
+        ->and($ctx->subscriptionRequests)->toBeEmpty();
 });

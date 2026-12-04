@@ -31,6 +31,7 @@ final class PaymentService
     private const LEGACY_CONSENT_TEXT = 'I authorize future automatic collection through Mollie only for renewal invoices of the recurring order identified above. Amounts will be based on the actual invoices. I will complete this first payment using the account or card to authorize. Automatic collection is not enabled by this release.';
     public const CONSENT_TEXT = 'I authorize %s to collect future renewal payments only for the recurring orders listed above through the payment method I select during Mollie checkout. Each order keeps its stated interval; amounts follow actual renewal invoices. One-time products, setup fees and first-invoice discounts are excluded.';
     private const TEST_SUBSCRIPTION_CONSENT_TEXT = 'I authorize %s to collect fixed card payments through Mollie for future renewals of the listed order at the stated interval. Each scheduled charge equals this invoice total.';
+    private const SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT = 'I authorize %s to collect future renewals of the listed order through Mollie using the recurring payment authorization established by my chosen checkout method. Each scheduled charge equals this invoice total. A bank payment may authorize future SEPA Direct Debit collections.';
 
     private const TERMINAL_STATUSES = ['failed', 'canceled', 'expired'];
 
@@ -221,7 +222,7 @@ final class PaymentService
             'can_pay' => $canPay, 'can_resume' => $enabled && !$canPay && $attempt && $attempt['status'] === 'open' && $attempt['error'] === null && $status !== 'manual_review' && $attempt['payment_id'] !== null && $mode->allows($attempt['consent_version'] === null ? 'oneoff' : 'first'),
             'can_verify' => $attempt && $attempt['consent_version'] !== null && $attempt['payment_id'] !== null,
             'scope_hash' => $this->scopeHash($context), 'consent_digest' => $this->consentDigest($context),
-            'consent_notice_text' => sprintf(($context['test_subscription'] ?? false) ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT, $scope['company_name']),
+            'consent_notice_text' => sprintf(($context['subscription_method_choice'] ?? false) ? self::SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT : (($context['test_subscription'] ?? false) ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT), $scope['company_name']),
             'consent_text' => $text, 'consent_version' => self::CONSENT_VERSION];
     }
 
@@ -285,12 +286,12 @@ final class PaymentService
             'recurring_currency' => $order->getCurrency()];
     }
 
-    private function consentText(array $scope, string $version = self::CONSENT_VERSION, bool $testSubscription = false): string
+    private function consentText(array $scope, string $version = self::CONSENT_VERSION, bool $testSubscription = false, bool $methodChoice = false): string
     {
         if ($version === self::CONSENT_VERSION) {
             $orders = array_map(static fn (array $order): string => 'Order #' . $order['order_id'] . ' (' . $order['order_title'] . '), ' . $order['period_title'], $scope['recurring_orders']);
 
-            return implode('; ', $orders) . '. ' . sprintf($testSubscription ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT, $scope['company_name']);
+            return implode('; ', $orders) . '. ' . sprintf($methodChoice ? self::SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT : ($testSubscription ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT), $scope['company_name']);
         }
         $text = match ($version) {
             'order-collection-v3' => sprintf(self::V3_CONSENT_TEXT, $scope['company_name']),
@@ -315,8 +316,8 @@ final class PaymentService
             'currency' => $invoice->getCurrency(), 'taxrate' => $invoice->getTaxrate(),
             'gateway_id' => (string) $gateway->getId(), 'environment' => $environment,
             'payment_mode' => $this->paymentMode($gateway)->value, 'version' => self::CONSENT_VERSION,
-            'text' => $this->consentText($scope, testSubscription: $testSubscription)]
-            + ($testSubscription ? ['test_subscription' => true] : []);
+            'text' => $this->consentText($scope, testSubscription: $testSubscription, methodChoice: $testSubscription)]
+            + ($testSubscription ? ['test_subscription' => true, 'subscription_method_choice' => true] : []);
     }
 
     private function scopeHash(array $context): string
@@ -387,7 +388,7 @@ final class PaymentService
                     $previous = (int) $order['order_id'];
                 }
                 if ($previous === 0 || $scope['invalid_references'] !== []
-                    || $attempt['consent_text'] !== $this->consentText($scope, testSubscription: ($context['test_subscription'] ?? false) === true)) {
+                    || $attempt['consent_text'] !== $this->consentText($scope, testSubscription: ($context['test_subscription'] ?? false) === true, methodChoice: ($context['subscription_method_choice'] ?? false) === true)) {
                     throw new \UnexpectedValueException();
                 }
 
@@ -694,11 +695,13 @@ final class PaymentService
             $this->provisionSubscription($id, reconcile: true);
         } catch (\Throwable) {
             $attempt = $this->attempts->find($id);
-            $reason = $attempt['subscription_id'] !== null
+            $reason = $attempt['error'] === 'subscription_rejected'
+                ? 'Mollie rejected creation. Correct the reported provider issue before the next retry.'
+                : ($attempt['subscription_id'] !== null
                 ? 'Provider ID saved. Verify the schedule and finish native registration.'
                 : ($attempt['subscription_request'] !== null
                     ? 'Provider creation failed or its outcome is uncertain. Recover by authenticated reads before taking action.'
-                    : 'Creation preflight failed. Review native order, mandate and gateway settings.');
+                    : 'Creation preflight failed. Review native order, mandate and gateway settings.'));
             $this->subscriptionProgress($attempt, $reason);
         }
     }
@@ -726,7 +729,7 @@ final class PaymentService
             }
 
             $original = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
-            if ($attempt['subscription_request'] !== null) {
+            if ($attempt['subscription_request'] !== null && $attempt['error'] !== 'subscription_rejected') {
                 if (!$reconcile && $attempt['subscription_id'] !== null && $this->di['mod_service']('Invoice', 'Subscription')->getSubscriptionRepository()
                     ->findOneBy(['sid' => $attempt['subscription_id'], 'payGateway' => (int) $attempt['gateway_id'], 'relType' => 'invoice', 'relId' => (int) $attempt['invoice_id']])) {
                     return;
@@ -749,7 +752,12 @@ final class PaymentService
             if ($reconcile && (json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR)['test_subscription'] ?? false) !== true) {
                 return;
             }
-            $invoice = $this->invoice((int) $attempt['invoice_id']);
+            $invoice = $this->di['em']->find(Invoice::class, (int) $attempt['invoice_id']);
+            if (!$invoice instanceof Invoice) {
+                $this->subscriptionProgress($attempt, 'The original native invoice no longer exists. Review the saved authorization.');
+
+                return;
+            }
             $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
             $terms = $this->subscriptionTerms($invoice, $scope);
             if ($terms === null) {
@@ -805,10 +813,8 @@ final class PaymentService
                 $mandates = new Repository\MandateRepository($this->attempts->connection);
                 $mandate = $mandates->write($mapping, $lease, fn () => $mandates->find($mapping['id'], $attempt['mandate_id']));
                 if ($mandate === null || $mandate['status'] !== 'valid' || $mandate['error'] !== null
-                    || $mandate['revocation'] !== null || $mandate['method'] !== 'creditcard') {
-                    $this->subscriptionProgress($attempt, $mandate !== null && $mandate['method'] !== 'creditcard'
-                        ? 'The mandate payment method is unsupported. Test subscriptions require a card mandate.'
-                        : 'The saved card mandate is unavailable, invalid or revoked.');
+                    || $mandate['revocation'] !== null || !in_array($mandate['method'], ['creditcard', 'directdebit', 'paypal'], true)) {
+                    $this->subscriptionProgress($attempt, 'The saved recurring mandate is unsupported, unavailable, invalid or revoked.');
 
                     return;
                 }
@@ -828,6 +834,13 @@ final class PaymentService
                 $this->assertPaymentMode($currentGateway, 'first');
                 $adapter = $this->di['mod_service']('Invoice', 'PayGateway')->getPaymentAdapter($currentGateway, $invoice);
                 $request['webhook'] = $this->trustedHostUrl((string) $adapter->getParam('notify_url'));
+                $context = json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
+                if (($context['subscription_method_choice'] ?? false) !== true && $mandate['method'] !== 'creditcard') {
+                    $this->subscriptionProgress($attempt, 'Historical consent only authorizes card subscriptions.');
+
+                    return;
+                }
+                $request['method'] = $mandate['method'];
                 $request['mandate'] = $attempt['mandate_id'];
                 (new SubscriptionCreation($this->di, $this->attempts))->register($attempt, $currentGateway, $order, $mapping, $client, $request);
             });
@@ -1058,9 +1071,6 @@ final class PaymentService
                 $payload['customerId'] = $customer['customer_id'];
                 $context = $customer['consent_scope'];
                 if (($context['test_subscription'] ?? false) === true) {
-                    $payload['method'] = 'creditcard';
-                }
-                if (isset($payload['method'])) {
                     $payload['metadata']['subscription_enrollment'] = '1';
                 }
                 $payload['metadata'] += ['scope_hash' => $this->scopeHash($context), 'customer_mapping' => $customer['id'], 'profile_id' => $customer['profile_id'], 'consent_version' => self::CONSENT_VERSION, 'consent_source' => $customer['consent_source']];

@@ -49,37 +49,81 @@ final class SubscriptionCreation
         if (!$owner instanceof Client || $owner->getCurrency() !== $request['currency']) {
             throw new \Payment_Exception('Subscription owner or currency changed.', [], 409);
         }
-        // The native order reservation survives uncertain provider outcomes and other attempts.
-        $reserved = $this->attempts->connection->executeStatement(
-            'UPDATE molliepayments_attempt SET subscription_order_id = ?, subscription_request = ? WHERE id = ? AND subscription_request IS NULL',
-            [$order->getId(), $encoded, $id],
-        );
-        if ($reserved !== 1) {
-            return;
+        if ($attempt['subscription_request'] !== null) {
+            $saved = json_decode($attempt['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
+            $saved += ['method' => 'creditcard'];
+            ksort($saved);
+            $current = $request;
+            ksort($current);
+            if ($attempt['error'] !== 'subscription_rejected' || $saved !== $current || $attempt['subscription_id'] !== null) {
+                throw new \Payment_Exception('Subscription retry requires the original rejected request.');
+            }
+            $sid = $this->recoverId($client, $request);
+            if ($sid !== null) {
+                $this->attempts->update($id, ['subscription_id' => $sid, 'error' => null]);
+                $this->recover($this->attempts->find($id), $gateway, $client);
+
+                return;
+            }
+            // Consume the rejected state before I/O. A crash or uncertain reply stays read-only.
+            $this->attempts->update($id, ['error' => null]);
+        } else {
+            // The native order reservation survives uncertain provider outcomes and other attempts.
+            $reserved = $this->attempts->connection->executeStatement(
+                'UPDATE molliepayments_attempt SET subscription_order_id = ?, subscription_request = ? WHERE id = ? AND subscription_request IS NULL',
+                [$order->getId(), $encoded, $id],
+            );
+            if ($reserved !== 1) {
+                return;
+            }
         }
 
+        $operation = 'POST';
         try {
-            $client->setIdempotencyKey('subscription-' . $id);
+            $client->setIdempotencyKey('subscription-mandate-' . $id);
             $remote = $client->send(new CreateSubscriptionRequest(
                 customerId: $request['customer'], amount: new Money($request['currency'], $request['amount']),
                 interval: $request['interval'], description: $request['description'], startDate: new Date($request['date']),
-                method: 'creditcard', metadata: $request['metadata'], webhookUrl: $request['webhook'], mandateId: $request['mandate'],
+                metadata: $request['metadata'], webhookUrl: $request['webhook'], mandateId: $request['mandate'],
             ));
             $this->assertIdentity($remote, $request, false);
             $sid = $remote->id;
             $this->attempts->update($id, ['subscription_id' => $sid]);
 
+            $operation = 'GET';
             $remote = $client->send(new GetSubscriptionRequest($request['customer'], $sid));
             $this->assertIdentity($remote, $request);
             if ($remote->id !== $sid || !$remote->isActive() || $remote->nextPaymentDate !== $request['date']) {
                 throw new \UnexpectedValueException();
             }
-            $this->attempts->update($id, ['subscription_id' => $sid]);
         } catch (\Mollie\Api\Exceptions\ApiException $error) {
-            $code = $error->getCode();
-            if ($code >= 400 && $code < 500 && !in_array($code, [408, 409, 425, 429], true)) {
-                $this->di['logger']->warning('Mollie rejected subscription creation or verification for attempt {attempt_id}. Review the Test gateway and saved enrollment.', ['attempt_id' => $id]);
+            $code = $error->getStatusCode();
+            $body = $error->getResponse()->json();
+            $rejected = $operation === 'POST' && in_array($code, [401, 403, 404, 415, 422], true);
+            if ($rejected) {
+                $this->attempts->update($id, ['error' => 'subscription_rejected']);
             }
+            $field = $body->field ?? null;
+            $detail = strtolower((string) ($body->detail ?? ''));
+            $reason = match (true) {
+                str_contains($detail, 'mutually exclusive') && str_contains($detail, 'mandateid') && str_contains($detail, 'method') => 'The method and mandateId parameters are mutually exclusive',
+                str_contains($detail, 'idempotency') => 'Idempotency conflict',
+                str_contains($detail, 'webhook') => 'Webhook URL rejected',
+                str_contains($detail, 'start date'), str_contains($detail, 'startdate') => 'Start date rejected',
+                str_contains($detail, 'mandate') => 'Mandate rejected',
+                str_contains($detail, 'method') => 'Payment method rejected',
+                str_contains($detail, 'interval') => 'Interval rejected',
+                str_contains($detail, 'amount') => 'Amount rejected',
+                default => 'See Mollie Dashboard or support for provider detail',
+            };
+            $requestId = $error->getResponse()->getPsrResponse()->getHeaderLine('X-Request-Id');
+            $this->di['logger']->warning('Mollie subscription {operation} for invoice {invoice_id}, attempt {attempt_id}: HTTP {status}, field {field}, {outcome}. {detail}. Request ID {request_id}. {action}', [
+                'operation' => $operation, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $id,
+                'status' => $code, 'field' => in_array($field, ['amount', 'amount.value', 'amount.currency', 'interval', 'description', 'startDate', 'method', 'mandateId', 'webhookUrl', 'profileId', 'testmode', 'metadata'], true) ? $field : 'unreported',
+                'detail' => $reason, 'request_id' => preg_match('/^(?:req_|request_|[a-f0-9]{8}-)[a-zA-Z0-9-]{8,80}$/D', $requestId) ? $requestId : 'unreported',
+                'outcome' => $rejected ? 'rejected' : 'requires verification',
+                'action' => $rejected ? 'Review the reported field and provider settings.' : 'Recover by authenticated reads.',
+            ]);
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
         } catch (\Throwable) {
             throw new \Payment_Exception('Mollie subscription could not be verified. Reconcile the saved creation request before continuing.', [], 409);
@@ -203,25 +247,34 @@ final class SubscriptionCreation
 
     private function createNative(\Box\Mod\Invoice\ServiceSubscription $service, Client $owner, PayGateway $gateway, array $attempt, array $request, string $sid, string $status = 'active'): void
     {
-        $service->create($owner, $gateway, [
-            'sid' => $sid, 'status' => $status, 'period' => $request['period'],
-            'currency' => $request['currency'], 'amount' => $request['amount'],
-            'rel_type' => 'invoice', 'rel_id' => (int) $attempt['invoice_id'],
-        ]);
+        try {
+            $service->create($owner, $gateway, [
+                'sid' => $sid, 'status' => $status, 'period' => $request['period'],
+                'currency' => $request['currency'], 'amount' => $request['amount'],
+                'rel_type' => 'invoice', 'rel_id' => (int) $attempt['invoice_id'],
+            ]);
+        } catch (\Throwable) {
+            $this->di['logger']->warning('MolliePayments native registration failed for invoice {invoice_id}, attempt {attempt_id}. Retry native cron to reconcile the saved provider subscription.', ['invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
+            throw new \Payment_Exception('Native registration could not finish. Recover the saved Mollie subscription.', [], 409);
+        }
         $this->di['logger']->info('MolliePayments subscription registered for invoice {invoice_id}, attempt {attempt_id}.', ['invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
     }
 
     private function recoverId(MollieApiClient $client, array $request): ?string
     {
         $matches = [];
-        foreach ($client->send(new GetPaginatedSubscriptionsRequest($request['customer'], limit: 50)) as $candidate) {
+        foreach ($client->send(new GetPaginatedSubscriptionsRequest($request['customer'], limit: 50))->getAutoIterator() as $candidate) {
             if (($candidate->metadata->subscription_attempt ?? null) === $request['metadata']['subscription_attempt']) {
                 $this->assertIdentity($candidate, $request, false);
                 $matches[] = $candidate->id;
             }
         }
 
-        return count($matches) === 1 ? $matches[0] : null;
+        if (count($matches) > 1) {
+            throw new \UnexpectedValueException();
+        }
+
+        return $matches[0] ?? null;
     }
 
     private function assertIdentity(Subscription $remote, array $request, bool $terms = true): void
@@ -236,7 +289,7 @@ final class SubscriptionCreation
             || $metadata !== $expected) {
             throw new \UnexpectedValueException();
         }
-        if ($terms && ($remote->mandateId !== $request['mandate'] || $remote->method !== 'creditcard'
+        if ($terms && ($remote->mandateId !== $request['mandate'] || ($remote->method !== null && $remote->method !== ($request['method'] ?? 'creditcard'))
             || $remote->amount->currency !== $request['currency'] || Amount::minor($remote->amount->value) !== Amount::minor($request['amount'])
             || $remote->interval !== $request['interval'] || $remote->startDate !== $request['date']
             || $remote->webhookUrl !== $request['webhook'] || $remote->times !== null)) {

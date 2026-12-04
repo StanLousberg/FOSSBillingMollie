@@ -43,6 +43,8 @@ final class SubscriptionRenewal
             $attempt = $db->fetchAssociative('SELECT * FROM molliepayments_attempt WHERE id = ? AND gateway_id = ? AND environment = ? AND subscription_id IS NULL', [$marker, $gatewayId, $environment]);
         }
         $request = $attempt ? json_decode($attempt['subscription_request'] ?? 'null', true, 512, JSON_THROW_ON_ERROR) : null;
+        $method = $payment->method instanceof \BackedEnum ? $payment->method->value : $payment->method;
+        $status = $payment->status instanceof \BackedEnum ? $payment->status->value : $payment->status;
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
         if (!$attempt || !is_array($request)
             || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null
@@ -52,6 +54,7 @@ final class SubscriptionRenewal
             || $payment->resource !== 'payment' || $sequence !== 'recurring' || $payment->mode !== $environment
             || $payment->customerId !== $request['customer'] || ($payment->profileId ?? null) !== $request['profile']
             || $payment->mandateId !== $request['mandate']
+            || (isset($request['method']) && ($method !== null || $status === 'paid') && $method !== $request['method'])
             || ($attempt['subscription_id'] === null && array_diff_assoc($request['metadata'] ?? [], (array) $payment->metadata) !== [])) {
             throw new \Payment_Exception('Subscription payment does not match the saved Mollie authorization.', [], 409);
         }
@@ -87,7 +90,6 @@ final class SubscriptionRenewal
             || $subscription->getPeriod() !== $authorized['recurring_orders'][0]['period']) {
             throw new \Payment_Exception('Native subscription does not match the saved Mollie authorization.', [], 409);
         }
-        $status = $payment->status instanceof \BackedEnum ? $payment->status->value : $payment->status;
         if ($status !== 'paid') {
             $tx->setTxnId($payment->id)->setTxnStatus($status)->setStatus(Transaction::STATUS_RECEIVED);
             $em->flush();

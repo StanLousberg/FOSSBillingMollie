@@ -12,7 +12,7 @@ Use **Payment Gateways → MolliePayments → Payment mode**, stored in native `
 | `one_time_only` | Allowed; skips onboarding | Rejected |
 | `recurring_only` | Rejected | Consent and one eligible recurring order required |
 
-On subscription-capable hosts, **Enabled**, **Test mode** and **Allow subscriptions** activate card enrollment. **Allow one-time payments** independently controls ordinary invoice payments. Older hosts retain the explicit mandate-only flow. Invalid modes fail closed. A saved-mode change blocks conflicting retries/resume without rewriting authorization or blocking reconciliation of verified paid money.
+On subscription-capable hosts, **Enabled**, **Test mode** and **Allow subscriptions** activate fixed-price enrollment. **Allow one-time payments** independently controls ordinary invoice payments. Older hosts retain the explicit mandate-only flow. Invalid modes fail closed. A saved-mode change blocks conflicting retries/resume without rewriting authorization or blocking reconciliation of verified paid money.
 
 Combined, mixed and otherwise ineligible invoices use Pay once where that mode permits it. Automatic-only invoices must pass native subscription eligibility for one genuine recurring order. Invalid order references cannot silently disappear from the consent. Guests cannot authorize automatic collection. Native free/credit-covered carts and other gateways remain Core responsibilities.
 
