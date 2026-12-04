@@ -47,7 +47,7 @@ test('native gateway routing preserves choice except in one-time-only mode', fun
         $ctx->em->flush();
     }
     $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway, $ctx->invoice);
-    $run = fn () => $adapter->getHtml(new stdClass(), $ctx->invoice->getId(), false);
+    $run = fn () => $adapter->getHtml(new stdClass(), $ctx->invoice->getId(), $eligible);
     if ($mode === 'recurring_only' && (!$owner || !$eligible)) {
         expect($run)->toThrow(Payment_Exception::class)->and($ctx->requests)->toBeEmpty();
     } else {
@@ -88,7 +88,7 @@ test('native gateway configuration defaults to both and saves the selected mode'
         $service->update($gateway, ['config' => ['payment_mode' => $mode]]);
         expect($service->getPaymentAdapter($gateway)->getParam('payment_mode'))->toBe($mode);
     }
-    expect(Payment_Adapter_MolliePayments::getConfig()['supports_subscriptions'])->toBeFalse();
+    expect(Payment_Adapter_MolliePayments::getConfig()['supports_subscriptions'])->toBe(Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout());
 });
 
 test('disallowed payment modes explain the required alternative without starting checkout', function (string $mode, string $message): void {

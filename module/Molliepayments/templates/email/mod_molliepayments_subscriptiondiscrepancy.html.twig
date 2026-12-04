@@ -1,0 +1,20 @@
+{% block subject %}{{ 'Mollie subscription amount mismatch — Invoice #%number%'|trans({'%number%': invoice_number}) }}{% endblock %}
+
+{% block content %}
+<p>{{ 'Review this renewal invoice and its Mollie subscription. Mollie may still collect a scheduled payment.'|trans }}</p>
+<ul>
+    <li>{{ 'Customer'|trans }} {{ customer_name }} (#{{ customer_id }})</li>
+    <li>{{ 'Order'|trans }} {{ order_name }} (#{{ order_id }})</li>
+    <li>{{ 'Invoice'|trans }} {{ invoice_number }} (#{{ invoice_id }})</li>
+    <li>{{ 'FOSSBilling amount'|trans }} {{ invoice_amount }} {{ invoice_currency }}</li>
+    <li>{{ 'Verified Mollie amount'|trans }} {{ provider_amount }} {{ provider_currency }}</li>
+    {% if difference is not null %}
+        <li>{{ 'Difference'|trans }} {{ difference }} {{ invoice_currency }}</li>
+    {% endif %}
+    <li>{{ 'Mollie subscription'|trans }} {{ subscription_id }}</li>
+    {% if next_date %}
+        <li>{{ 'Next scheduled collection'|trans }} {{ next_date }}</li>
+    {% endif %}
+</ul>
+<p><a href="{{ invoice_url }}">{{ 'Review invoice in FOSSBilling'|trans }}</a></p>
+{% endblock %}

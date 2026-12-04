@@ -7,7 +7,7 @@ use Box\Mod\Order\Entity\Order;
 
 require_once dirname(__DIR__) . '/MultiOrderContext.php';
 
-test('v4 classifies native mixed orders and pays the entire invoice with one first payment', function (array $periods, ?string $adjustment, int $count, int $periodCount): void {
+test('native mixed order classification is preserved and ineligible invoices use pay-once', function (array $periods, ?string $adjustment, int $count, int $periodCount): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     foreach ($periods as $period) {
         mollieExtraOrder($ctx, $period);
@@ -20,6 +20,14 @@ test('v4 classifies native mixed orders and pays the entire invoice with one fir
     expect($page['recurring_orders'])->toHaveCount($count)->and($page['period_count'])->toBe($periodCount)
         ->and(count($page['one_time_orders']))->toBe(count(array_filter($periods, static fn ($p) => $p === null)))
         ->and(count($page['one_time_lines']))->toBe($adjustment === null ? 0 : 1);
+    if ($periods !== [] || $adjustment !== null) {
+        expect($page['can_authorize'])->toBeFalse()
+            ->and(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class, 'ineligible');
+        $ctx->payments->checkoutRoute($ctx->invoice->getId(), $ctx->gateway->getId());
+        expect($ctx->payload['sequenceType'])->toBe('oneoff')->and($ctx->customerRequests)->toBeEmpty();
+
+        return;
+    }
     mollieFirst($ctx);
     $row = mollieAttempt($ctx);
     $scope = json_decode($row['consent_scope'], true);
@@ -84,12 +92,15 @@ test('any invalid recurring component blocks the entire mixed authorization', fu
 
 test('mixed authorization rejects changed context before provider payment creation or unresolved replay', function (string $case, bool $reserved): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    $other = mollieExtraOrder($ctx, '1Y');
-    $notice = $ctx->payments->onboarding($ctx->invoice->getId());
     if ($reserved) {
         mollieFirst($ctx);
+    }
+    $other = mollieExtraOrder($ctx, '1Y');
+    if ($reserved) {
+        mollieHistoricalScope($ctx);
         $ctx->db->update('molliepayments_attempt', ['payment_id' => null, 'status' => 'creating'], ['id' => mollieAttempt($ctx)['id']]);
     }
+    $notice = $ctx->payments->onboarding($ctx->invoice->getId());
     if ($case === 'replace') {
         $replacement = mollieExtraOrder($ctx, '1Y');
         $item = $ctx->em->getRepository(Box\Mod\Invoice\Entity\InvoiceItem::class)->findOneBy(['invoice' => $ctx->invoice, 'relId' => (string) $other->getId()]);
@@ -121,8 +132,9 @@ test('mixed authorization rejects changed context before provider payment creati
 
 test('v4 local or authenticated provider scope tampering fails before accounting', function (string $case): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $before = mollieAttempt($ctx);
     if ($case === 'provider_hash') {
         $ctx->mutatePayment = static function (array $p): array {
@@ -149,7 +161,7 @@ test('mixed invoice mode matrix preserves exact authorization and oneoff has no 
     mollieExtraOrder($ctx, null);
     mollieExtraOrder($ctx, '1Y');
     mollieSetPaymentMode($ctx, $mode);
-    $allowed = $first ? $mode !== 'one_time_only' : $mode !== 'recurring_only';
+    $allowed = !$first && $mode !== 'recurring_only';
     $start = static fn () => $first ? mollieFirst($ctx) : $ctx->payments->oneTimeCheckout($ctx->invoice->getId());
     if (!$allowed) {
         expect($start)->toThrow(Payment_Exception::class)->and($ctx->requests)->toBeEmpty();
@@ -188,10 +200,8 @@ test('multiple one-time orders never become recurring authorization', function (
     expect($ctx->payload['sequenceType'])->toBe('oneoff')->and($ctx->customerRequests)->toBeEmpty();
 });
 
-test('a mixed cart creates one first attempt and reuses the Customer without expanding consent', function (): void {
+test('an eligible cart creates one first attempt and reuses the Customer without expanding consent', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx, '1Y');
-    mollieExtraOrder($ctx, null);
     $ctx->invoice->setGateway($ctx->gateway);
     $ctx->em->flush();
     mollieResolveCustomer($ctx);
@@ -209,8 +219,9 @@ test('a mixed cart creates one first attempt and reuses the Customer without exp
 
 test('policy changes preserve accepted v4 evidence while disallowing conflicting checkout', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $before = mollieAttempt($ctx);
     mollieSetPaymentMode($ctx, 'one_time_only');
     expect(fn () => $ctx->payments->resumeCheckout($ctx->invoice->getId()))->toThrow(Payment_Exception::class);
@@ -223,8 +234,9 @@ test('policy changes preserve accepted v4 evidence while disallowing conflicting
 
 test('native service activation identifiers do not invalidate the accepted recurring orders', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
     $ctx->order->setStatus(Order::STATUS_ACTIVE)->setServiceId(123);
@@ -250,8 +262,9 @@ test('unknown discount references and contradictory custom periods fail closed',
 
 test('v4 missing acceptance timestamp blocks unresolved replay before a second POST', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $row = mollieAttempt($ctx);
     $ctx->db->update('molliepayments_attempt', ['payment_id' => null, 'status' => 'creating', 'consent_accepted_at' => null], ['id' => $row['id']]);
     expect(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class)
@@ -272,8 +285,9 @@ test('invoice-backed cart notice accepts the native hash and rejects foreign own
 
 test('onboarding retains historical consent after an order title changes', function (bool $paid): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     if ($paid) {
         $ctx->status = 'paid';
         mollieWebhook($ctx);

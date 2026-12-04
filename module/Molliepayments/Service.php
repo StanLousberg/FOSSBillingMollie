@@ -38,7 +38,7 @@ final class Service implements InjectionAwareInterface
         $configuration = clone $this->di['em']->getConfiguration();
         $configuration->setMetadataCache(new \Symfony\Component\Cache\Adapter\ArrayAdapter());
         $schemaManager = new \Doctrine\ORM\EntityManager($this->di['em']->getConnection(), $configuration);
-        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class]);
+        \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class, Entity\SubscriptionDiscrepancy::class]);
 
         return true;
     }
@@ -98,9 +98,35 @@ final class Service implements InjectionAwareInterface
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function checkSubscriptionInvoice(\Box\Mod\Invoice\Event\AfterAdminInvoiceIssueEvent $event): void
+    {
+        (new SubscriptionNotice($this->di))->issued($event->invoiceId);
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function retrySubscriptionNotice(\Box\Mod\Invoice\Event\BeforeAdminInvoiceSendReminderEvent $event): void
+    {
+        (new SubscriptionNotice($this->di))->issued($event->invoiceId);
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function provisionActivatedSubscription(\Box\Mod\Order\Event\AfterAdminOrderActivateEvent $event): void
+    {
+        try {
+            $this->payments()->provisionActivatedOrder($event->orderId);
+        } catch (\Throwable $error) {
+            $this->di['logger']->warning('MolliePayments subscription activation lookup failed for order {order_id}. {reason}', [
+                'order_id' => $event->orderId, 'reason' => $error::class,
+            ]);
+        }
+    }
+
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
     public function retryPendingMandates(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
     {
-        $this->payments()->retryPendingMandates();
+        $payments = $this->payments();
+        $payments->retryPendingMandates();
+        $payments->retrySubscriptionCreation();
     }
 
     #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]

@@ -13,16 +13,12 @@
             <p class="mb-4">
                 {% if onboarding.historical_authorization %}
                 Review the original authorization and the current eligibility of each order.
-                {% elseif onboarding.payment_mode == 'both' %}
-                Choose how you want to pay for your invoice.
-                With <strong>Pay once</strong>, you pay this invoice
-                and manually pay each future renewal invoice.
-                With <strong>Authorize and pay</strong>, you can
-                authorize automatic payments for future renewals.
-                {% elseif onboarding.payment_mode == 'recurring_only' %}
-                Authorize future renewal payments for the listed recurring products and pay this invoice.
+                {% elseif onboarding.collection_enabled|default(false) %}
+                Authorize Mollie to collect future renewals automatically and pay this invoice.
+                {% elseif onboarding.can_authorize %}
+                Pay this invoice and authorize future automatic renewals. Automatic collection is currently disabled.
                 {% else %}
-                Pay this invoice once. Future renewal invoices are paid manually.
+                Return to the invoice to see available payment options.
                 {% endif %}
             </p>
 
@@ -154,34 +150,6 @@
 
                 <div class="row g-3 mb-3">
 
-                    {% if onboarding.can_pay_once %}
-                    <div class="col-12 col-md-6">
-                        <form
-                            id="molliepayments-oneoff"
-                            method="post"
-                            action="{{ 'molliepayments/checkout'|api_url }}"
-                        >
-                            <input
-                                type="hidden"
-                                name="CSRFToken"
-                                value="{{ CSRFToken }}"
-                            >
-                            <input
-                                type="hidden"
-                                name="invoice_id"
-                                value="{{ onboarding.invoice_id }}"
-                            >
-
-                            <button
-                                class="btn btn-outline-secondary w-100 text-wrap"
-                                type="submit"
-                            >
-                                Pay once
-                            </button>
-                        </form>
-                    </div>
-
-                    {% endif %}
                     {% if onboarding.can_authorize %}
                     <div class="col-12 col-md-6">
                         <form
@@ -225,7 +193,6 @@
 
                 <p class="small text-secondary mb-4">
                     Renewal prices may change following advance notice.
-                    {% if onboarding.can_authorize %}Automatic recurring collection is not yet enabled in this release.{% endif %}
                 </p>
 
             {% endif %}
@@ -302,7 +269,6 @@
 
     const forms = document.querySelectorAll(
         '#molliepayments-onboarding, ' +
-        '#molliepayments-oneoff, ' +
         '#molliepayments-verify, ' +
         '#molliepayments-resume'
     );

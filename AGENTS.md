@@ -28,6 +28,7 @@ This document describes the repository's goals, constraints, architecture and wo
 12. Verify functionality against the actual installed FOSSBilling version and the latest supported upstream release.
 13. Prefer existing Bootstrap and native Twig conventions for UI integration rather than introducing duplicate frontend systems.
 14. Treat FOSSBilling Core as the source of truth for native behavior and Mollie as the source of truth for provider behavior.
+15. Compare material subscription designs with the installed Stripe and PayPalEmail adapters and native Subscription service. For extra persistence or lifecycle machinery, explain the need and the simplest alternatives before adding it.
 
 ## Non-negotiable architecture boundaries
 
@@ -78,9 +79,9 @@ Legacy wallet columns and ledger history must be preserved by additive-only migr
 - **Mollie** owns payment processing and authoritative provider-side customers/mandates/payment state.
 - **MolliePayments** maps both systems safely and persists the minimal locally required state, authorization evidence and audit links.
 - **Mollie Subscriptions** are the approved architecture for future automatic collection. Mollie owns scheduling, recurring payment creation and retries. FOSSBilling owns renewal prices, tax, discounts, invoice issuance, accounting and service lifecycle.
-- Require fresh provider authorization and verified exact order coverage before future subscription creation. Group compatible recurring orders from the same authorized checkout only where native renewal, ownership, cancellation, payment exclusivity and communications are proven. Keep one-time items out of renewals.
-- Protect each covered term from competing payment and account credit for as long as Mollie may charge it. Later phases must compare finalized native invoice amount, currency, membership and term to an authenticated subscription schedule at issuance. See [Phase 1 contracts](docs/SUBSCRIPTIONS_PHASE_1.md).
-- Automatic subscription creation stays disabled through the Phase 1 review gate. Keep `supports_subscriptions=false` until the native integration is proven appropriate.
+- Require fresh provider authorization and verified exact order coverage before future subscription creation. Require a genuine source invoice with exactly one order that passes native subscription eligibility and Mollie constraints. Combined or ineligible invoices can use pay-once where allowed. Refuse them explicitly in automatic-only mode.
+- Use native subscription registration, renewal, cancellation, competing-payment behavior and invoice communications. The native paths can still accept independent payment. Keep Mollie initiation and settlement idempotent and preserve genuine excess receipts for native reconciliation. Compare the finalized renewal amount, currency and term at issuance and receipt. Use native receipt processing, and queue discrepancies only for staff with invoice-view permission.
+- Keep `supports_subscriptions=false` and runtime subscription creation disabled until renewal callback settlement, native cancellation and applicable notices are implemented and reviewed.
 - Local mandate management means synchronized metadata and administration workflows. It does **not** mean storing full bank account/card information or becoming the mandate's provider-side authority.
 
 ## Security-critical invariants
@@ -94,7 +95,7 @@ Legacy wallet columns and ledger history must be preserved by additive-only migr
 - Secrets belong in secure runtime settings; never in source, test fixtures, logs, screenshots or GitHub issues.
 - Maintain a strict **test-mode vs live-mode** boundary.
 - `supports_one_time_payments` is enabled for development validation, protected by mocked-provider/native-accounting tests. Keep `supports_subscriptions` false. Do not claim production readiness without real Mollie Test-mode E2E evidence.
-- A committed unique active-invoice reservation precedes any provider creation request. Preserve exact payload/idempotency identity across retries; never replay unresolved creation after 45 minutes or with a rotated credential.
+- A committed unique active-invoice reservation precedes payment creation. Preserve exact payload/idempotency identity across retries; never replay unresolved payment creation after 45 minutes or with a rotated credential. Subscription creation reserves the exact native order and original request on the settled attempt before POST. Recover ambiguous subscription outcomes through authenticated reads against the frozen request. Require explicit new enrollment for new subscription creation and keep historical consent verifiable.
 - Only authenticated `paid` with a paid timestamp settles. Invoice locking, native transaction claims and the attempt settlement guard jointly protect accounting; never re-claim a transaction inside the adapter.
 - Commit the verified credit, native invoice debit/paid state, transaction history and attempt guard atomically. Dispatch payment events after commit; native cron executes pending item tasks.
 - Checkout never reserves or spends existing account credit. Previously charged items and prior invoice allocations fail closed until FOSSBilling provides a supported outstanding-balance API; currency mismatches, non-two-decimal currencies and Add Funds invoices also fail closed.
