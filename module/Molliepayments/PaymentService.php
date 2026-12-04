@@ -17,6 +17,7 @@ use Box\Mod\Molliepayments\Support\Amount;
 use Box\Mod\Molliepayments\Support\Credentials;
 use Box\Mod\Molliepayments\Support\MollieClientFactory;
 use Box\Mod\Molliepayments\Support\PaymentMode;
+use Box\Mod\Order\Entity\Order;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
@@ -164,7 +165,7 @@ final class PaymentService
         if ($attempt && in_array($attempt['status'], self::TERMINAL_STATUSES, true)) {
             $status = 'payment_failed';
         }
-        if ($attempt && ($attempt['error'] !== null || $status === 'manual_review')) {
+        if ($attempt && (!in_array($attempt['error'], [null, AttemptRepository::SUBSCRIPTION_ACTIVATION_PENDING], true) || $status === 'manual_review')) {
             $status = 'manual_review';
             $canPay = false;
         } elseif ($invoice->getStatus() === Invoice::STATUS_PAID && $status === 'not_started') {
@@ -248,8 +249,8 @@ final class PaymentService
             return null;
         }
         $entry = $scope['recurring_orders'][0];
-        $order = $this->di['em']->find(\Box\Mod\Order\Entity\Order::class, (int) $entry['order_id']);
-        if (!$order instanceof \Box\Mod\Order\Entity\Order || $order->getPromoId() !== null
+        $order = $this->di['em']->find(Order::class, (int) $entry['order_id']);
+        if (!$order instanceof Order || $order->getPromoId() !== null
             || $this->invoiceService()->getOrderIdFromInvoice((int) $invoice->getId()) !== $order->getId()
             || ($entry['recurring_amount'] ?? $this->recurringPrice($entry)['recurring_amount']) !== Amount::fromHost($this->invoiceService()->getTotal($invoice))) {
             return null;
@@ -275,7 +276,7 @@ final class PaymentService
     /** Read-only composition of the same renewal line and promo resolvers used by Core. */
     private function recurringPrice(array $scope): array
     {
-        $order = $this->di['em']->find(\Box\Mod\Order\Entity\Order::class, (int) $scope['order_id']);
+        $order = $this->di['em']->find(Order::class, (int) $scope['order_id']);
         ['price' => $price, 'line' => $line] = $this->invoiceService()->resolveRenewalLine($order);
         $item = new InvoiceItem();
         $item->setPrice((string) $price)->setQuantity($line['quantity'] ?? $order->getQuantity());
@@ -748,7 +749,7 @@ final class PaymentService
 
                 return;
             }
-            $this->attempts->update($id, []);
+            $this->attempts->update($id, $attempt['error'] === AttemptRepository::SUBSCRIPTION_ACTIVATION_PENDING ? ['error' => null] : []);
             if ($reconcile && (json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR)['test_subscription'] ?? false) !== true) {
                 return;
             }
@@ -773,14 +774,21 @@ final class PaymentService
                 || ($authorized['recurring_orders'][0]['recurring_amount'] ?? null) !== Amount::fromHost($this->invoiceService()->getTotal($invoice))) {
                 return;
             }
+            $wait = $this->subscriptionActivationWait($invoice, $order);
+            if ($wait !== null) {
+                if ($attempt['subscription_request'] === null && in_array($attempt['error'], [null, AttemptRepository::SUBSCRIPTION_ACTIVATION_PENDING], true)) {
+                    $this->attempts->update($id, ['error' => AttemptRepository::SUBSCRIPTION_ACTIVATION_PENDING]);
+                }
+                $this->subscriptionProgress($attempt, $wait);
+
+                return;
+            }
             $request = $this->subscriptionRequest($invoice, $terms, $attempt);
             if ($request === null) {
                 $date = $order->getExpiresAt()?->format('Y-m-d');
-                $reason = match (true) {
-                    $order->getStatus() !== 'active', $order->getActivatedAt() === null => 'Native order activation is incomplete.',
-                    $date === null, $date <= date('Y-m-d') => 'The first collection date is missing or has elapsed. Review the native order expiry.',
-                    default => 'Check the native activation task and original invoice total.',
-                };
+                $reason = $date === null || $date <= date('Y-m-d')
+                    ? 'The first collection date is missing or has elapsed. Review the native order expiry.'
+                    : 'Check the original native invoice, order and invoice total.';
                 $this->subscriptionProgress($attempt, $reason);
 
                 return;
@@ -854,19 +862,27 @@ final class PaymentService
         [$order, $period, $interval] = $terms;
         $date = $order->getExpiresAt()?->format('Y-m-d');
         $amount = Amount::fromHost($this->invoiceService()->getTotalWithTax($invoice));
-        if ($invoice->getStatus() !== Invoice::STATUS_PAID || $order->getStatus() !== 'active'
-            || $order->getActivatedAt() === null || $order->getActivatedAt() > new \DateTimeImmutable()
+        if ($invoice->getStatus() !== Invoice::STATUS_PAID || $this->subscriptionActivationWait($invoice, $order) !== null
             || $date === null || $date <= date('Y-m-d')
             || $order->getPromoId() !== null || Amount::minor($amount) <= 0 || Amount::minor($amount) !== Amount::minor($attempt['amount'])) {
             return null;
         }
+
+        return ['period' => $period, 'interval' => $interval, 'date' => $date, 'amount' => $amount, 'currency' => Amount::currency($attempt['currency'])];
+    }
+
+    private function subscriptionActivationWait(Invoice $invoice, Order $order): ?string
+    {
+        if ($order->getStatus() !== 'active' || $order->getActivatedAt() === null || $order->getActivatedAt() > new \DateTimeImmutable()) {
+            return 'Native order activation is incomplete.';
+        }
         foreach ($this->invoiceService()->getInvoiceItemRepository()->findByInvoiceId((int) $invoice->getId()) as $item) {
             if ($item->getType() === InvoiceItem::TYPE_ORDER && $item->getStatus() !== InvoiceItem::STATUS_EXECUTED) {
-                return null;
+                return 'The native invoice order task has not finished.';
             }
         }
 
-        return ['period' => $period, 'interval' => $interval, 'date' => $date, 'amount' => $amount, 'currency' => Amount::currency($attempt['currency'])];
+        return null;
     }
 
     public function assertSettledTransaction(array $attempt): void

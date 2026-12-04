@@ -41,8 +41,6 @@ test('settled first payment creates one exact future subscription and registers 
     mollieProvisionSubscription($ctx); // Native order task is still pending.
     expect($ctx->subscriptionRequests)->toBeEmpty();
     mollieSubscriptionActivate($ctx);
-    $ctx->payments->retrySubscriptionCreation(); // Runtime gate stays closed.
-    expect($ctx->subscriptionRequests)->toBeEmpty();
     mollieProvisionSubscription($ctx);
     mollieProvisionSubscription($ctx);
 
@@ -96,6 +94,84 @@ test('an unusable mandate, unsafe date or changed context prevents creating a sc
     }
     expect($ctx->subscriptionRequests)->toBeEmpty()->and(mollieAttempt($ctx)['subscription_request'])->toBeNull();
 })->with(['missing', 'pending', 'invalid', 'unsupported', 'date', 'gateway', 'mode', 'currency']);
+
+test('native cron provisions as soon as both activation prerequisites are complete', function (string $activation): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        test()->markTestSkipped('Requires native subscription checkout.');
+    }
+    $ctx = mollieOnboarding(molliePaymentContext());
+    $ctx->gateway->setAllowRecurrent(true);
+    $ctx->em->flush();
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+
+    $orders = Mockery::mock(Box\Mod\Order\Service::class)->makePartial()->shouldAllowMockingProtectedMethods();
+    $orders->setDi($ctx->di);
+    $orders->shouldReceive('getOrderService')->andReturn(new stdClass());
+    $orders->shouldReceive('_callOnService')->with($ctx->order, Box\Mod\Order\Entity\Order::ACTION_ACTIVATE)->once()->andReturn([]);
+    $orders->shouldReceive('saveStatusChange')->andReturnNull();
+    $ctx->services['order'] = $orders;
+    $ctx->di['period'] = $ctx->di->protect(static fn (string $period) => new FOSSBilling\Core\Period($period));
+    $ctx->item->setTask(Box\Mod\Invoice\Entity\InvoiceItem::TASK_ACTIVATE);
+    $product = $ctx->services['product']->findProductById((int) $ctx->order->getProductId());
+    $product->setSetup($activation === 'manual' ? Box\Mod\Product\Service::SETUP_MANUAL : Box\Mod\Product\Service::SETUP_AFTER_PAYMENT);
+    $ctx->em->flush();
+    $ctx->di['event_dispatcher']->addListener(Box\Mod\Order\Event\AfterAdminOrderActivateEvent::class, function () use ($ctx): void {
+        expect($ctx->item->getStatus())->not->toBe(Box\Mod\Invoice\Entity\InvoiceItem::STATUS_EXECUTED);
+        $ctx->payments->retrySubscriptionCreation();
+        expect($ctx->subscriptionRequests)->toBeEmpty();
+    });
+    if ($activation === 'immediate') {
+        $ctx->di['event_dispatcher']->addListener(Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent::class, fn () => $ctx->itemService->executeTask($ctx->item));
+    }
+    mollieWebhook($ctx);
+    if ($activation !== 'immediate') {
+        $wait = mollieAttempt($ctx);
+        $mandateRequests = count($ctx->mandateRequests);
+        $ctx->payments->retrySubscriptionCreation();
+        expect($wait['error'])->toBe('subscription_activation_pending')
+            ->and(mollieAttempt($ctx)['updated_at'])->toBe($wait['updated_at'])
+            ->and($ctx->mandateRequests)->toHaveCount($mandateRequests)
+            ->and($ctx->subscriptionRequests)->toBeEmpty();
+
+        if ($activation === 'batch') {
+            $ctx->db->update('invoice', ['paid_at' => '2025-01-01 00:00:00'], ['id' => $ctx->invoice->getId()]);
+            $ctx->invoiceService->doBatchPaidInvoiceActivation();
+        } else {
+            $orders->activateOrder($ctx->order);
+            $ctx->payments->retrySubscriptionCreation();
+            expect($ctx->subscriptionRequests)->toBeEmpty();
+            $ctx->itemService->executeTask($ctx->item);
+        }
+        $ctx->payments->retrySubscriptionCreation();
+    }
+
+    $ctx->payments->retrySubscriptionCreation();
+    mollieWebhook($ctx);
+    expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET'])
+        ->and(mollieAttempt($ctx)['error'])->toBeNull()
+        ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
+})->with(['immediate', 'manual', 'batch']);
+
+test('activation readiness does not bypass provider and mandate backoff', function (string $condition): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        test()->markTestSkipped('Requires native subscription checkout.');
+    }
+    $ctx = mollieOnboarding(molliePaymentContext());
+    $ctx->gateway->setAllowRecurrent(true);
+    $ctx->em->flush();
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx, static fn () => throw new RuntimeException('provider outcome unknown'));
+    $ctx->mandateStatus = $condition === 'mandate pending' ? 'pending' : 'valid';
+    $ctx->di['event_dispatcher']->addListener(Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent::class, fn () => mollieSubscriptionActivate($ctx));
+    mollieWebhook($ctx);
+    $mandateRequests = count($ctx->mandateRequests);
+    $ctx->payments->retrySubscriptionCreation();
+
+    expect($ctx->mandateRequests)->toHaveCount($mandateRequests)
+        ->and($ctx->subscriptionRequests)->toHaveCount($condition === 'mandate pending' ? 0 : 1)
+        ->and(mollieAttempt($ctx)['error'])->not->toBe('subscription_activation_pending');
+})->with(['mandate pending', 'provider failure']);
 
 test('a lost subscription response permits authenticated recovery without a second post', function (bool $found): void {
     $ctx = mollieOnboarding(molliePaymentContext());

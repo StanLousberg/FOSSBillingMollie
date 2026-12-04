@@ -11,6 +11,7 @@ use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 final class AttemptRepository
 {
     public const TABLE = 'molliepayments_attempt';
+    public const SUBSCRIPTION_ACTIVATION_PENDING = 'subscription_activation_pending';
 
     public function __construct(public readonly Connection $connection)
     {
@@ -52,6 +53,8 @@ final class AttemptRepository
 
     public function subscriptionCandidates(string $consentVersion, bool $creationEnabled): array
     {
+        $orderReference = $this->connection->getDatabasePlatform()->getConcatExpression("''", 'activated.id');
+
         return $this->connection->fetchFirstColumn(
             "SELECT a.id FROM molliepayments_attempt a
              LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
@@ -59,11 +62,22 @@ final class AttemptRepository
              WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
                AND (a.subscription_request IS NOT NULL OR (? = '1' AND a.onboarding_status = 'ready' AND a.request LIKE ? ESCAPE '!'
                  AND EXISTS (SELECT 1 FROM invoice i WHERE i.id = a.invoice_id)))
-               AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
+               AND a.settled_transaction_id IS NOT NULL
+               AND (CASE WHEN a.subscription_request IS NULL AND a.error = ? THEN
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM invoice_item item JOIN client_order activated ON item.rel_id = $orderReference
+                        WHERE item.invoice_id = a.invoice_id AND item.type = 'order'
+                          AND activated.status = 'active' AND activated.activated_at <= ?
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM invoice_item pending WHERE pending.invoice_id = a.invoice_id AND pending.type = 'order'
+                          AND (pending.status IS NULL OR pending.status <> 'executed')
+                    ) THEN 1 ELSE 0 END
+                    WHEN a.updated_at < ? THEN 1 ELSE 0 END) = 1
                AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
              ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",
             // New enrollments use canonical json_encode output. Provisioning verifies the decoded marker.
-            [$consentVersion, $creationEnabled ? '1' : '0', '%"subscription!_enrollment":"1"%', Timestamps::now(-300), Timestamps::now(-3600)],
+            [$consentVersion, $creationEnabled ? '1' : '0', '%"subscription!_enrollment":"1"%',
+                self::SUBSCRIPTION_ACTIVATION_PENDING, date('Y-m-d H:i:s'), Timestamps::now(-300), Timestamps::now(-3600)],
         );
     }
 

@@ -913,7 +913,12 @@ test('MariaDB independent subscription workers reserve one provider post and one
     mollieFirst($ctx);
     mollieSubscriptionProvider($ctx);
     mollieWebhook($ctx);
+    mollieProvisionSubscription($ctx);
+    $repo = new Box\Mod\Molliepayments\Repository\AttemptRepository($ctx->db);
+    $version = Box\Mod\Molliepayments\PaymentService::CONSENT_VERSION;
+    expect($repo->subscriptionCandidates($version, true))->toBe([]);
     mollieSubscriptionActivate($ctx);
+    expect($repo->subscriptionCandidates($version, true))->toBe([mollieAttempt($ctx)['id']]);
     $ctx->db->close();
 
     $requests = tempnam(sys_get_temp_dir(), 'mp-subscription-posts-');
