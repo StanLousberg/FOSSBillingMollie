@@ -418,12 +418,16 @@ test('native editable announcement template queues for the billing recipient wit
         ->and($queued->getAttachmentContent())->toBe('%PDF-fixture');
 });
 
-test('authenticated subscription callback records the native receipt once and preserves delayed money', function (string $case): void {
+test('authenticated subscription callback uses native renewal accounting and records each receipt once', function (string $case): void {
     $ctx = mollieNativeSubscriptionContext();
     mollieFirst($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
-    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable($case === 'delayed' ? '+1 month' : 'today'));
+    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable(match ($case) {
+        'early' => '+3 days',
+        'delayed' => '-3 days',
+        default => 'today',
+    }));
     // Keep downstream service provisioning outside this native accounting fixture.
     $items = Mockery::mock(Box\Mod\Invoice\ServiceInvoiceItem::class)->makePartial();
     $items->setDi($ctx->di);
@@ -437,7 +441,7 @@ test('authenticated subscription callback records the native receipt once and pr
         'subscription_id' => 'sub_disposable',
         'subscription_order_id' => $ctx->order->getId(),
         'subscription_request' => json_encode(['customer' => 'cst_disposable', 'profile' => 'pfl_disposable',
-            'mandate' => 'mdt_disposable', 'date' => $case === 'ambiguous' ? date('Y-m-d', strtotime('-1 month')) : date('Y-m-d')], JSON_THROW_ON_ERROR),
+            'mandate' => 'mdt_disposable', 'date' => date('Y-m-d', strtotime('-1 month'))], JSON_THROW_ON_ERROR),
     ], ['id' => $attempt['id']]);
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok([
         'resource' => 'payment', 'id' => 'tr_renewal', 'status' => $case === 'pending' ? 'pending' : 'paid', 'mode' => $case === 'environment' ? 'live' : 'test', 'sequenceType' => 'recurring',
@@ -451,11 +455,16 @@ test('authenticated subscription callback records the native receipt once and pr
     $ctx->em->persist($tx);
     $ctx->em->flush();
     $data = ['post' => ['id' => 'tr_renewal']];
-    if (in_array($case, ['independent', 'existing', 'interrupted'], true)) {
+    if (in_array($case, ['independent', 'advanced', 'existing', 'interrupted'], true)) {
         $prior = $ctx->invoiceService->generateForOrder($ctx->order);
         $ctx->invoiceService->issueInvoice($prior, ['use_credits' => false]);
-        if ($case === 'independent') {
+        if (in_array($case, ['independent', 'advanced'], true)) {
             $ctx->invoiceService->markAsPaid($prior, false);
+            if ($case === 'advanced') {
+                $ctx->order->setExpiresAt(new DateTimeImmutable('+1 month'))->setUnpaidInvoiceId(null);
+                $ctx->invoiceService->getInvoiceItemRepository()->findByInvoiceId($prior->getId())[0]->setStatus(InvoiceItem::STATUS_EXECUTED);
+                $ctx->em->flush();
+            }
         } elseif ($case === 'interrupted') {
             $tx->setOriginalInvoiceId($ctx->invoice->getId())->setSId('sub_disposable')->setTxnId('tr_renewal')->setInvoice($prior);
             $ctx->order->setExpiresAt(new DateTimeImmutable('+1 month'));
@@ -500,7 +509,7 @@ test('authenticated subscription callback records the native receipt once and pr
 
         return;
     }
-    if (in_array($case, ['matching', 'completion'], true)) {
+    if (in_array($case, ['matching', 'early', 'delayed', 'short', 'completion'], true)) {
         $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('received')->setIpn($data);
         $ctx->em->persist($duplicate);
         $ctx->em->flush();
@@ -511,12 +520,14 @@ test('authenticated subscription callback records the native receipt once and pr
     }
     $ctx->transactionService->preProcessTransaction($tx);
 
+    $allocated = in_array($case, ['matching', 'early', 'delayed', 'existing', 'interrupted', 'completion'], true);
     expect($tx->getOriginalInvoiceId())->toBe($ctx->invoice->getId())
+        ->and(mollieBalance($ctx))->toBe($allocated ? 0 : ($case === 'short' ? 1000 : 1234))
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2)
-        ->and($tx->getInvoice()?->getStatus())->toBe(in_array($case, ['matching', 'existing', 'interrupted', 'completion'], true) ? 'paid' : null)
-        ->and($paidEvents)->toBe(in_array($case, ['matching', 'existing', 'interrupted', 'completion'], true) ? 1 : 0)
-        ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe(in_array($case, ['delayed', 'ambiguous'], true) ? 1 : 2);
-})->with(['matching', 'delayed', 'ambiguous', 'short', 'pending', 'existing', 'independent', 'interrupted', 'completion', 'subscription', 'profile', 'customer', 'environment']);
+        ->and($tx->getInvoice()?->getStatus())->toBe($allocated ? 'paid' : null)
+        ->and($paidEvents)->toBe($allocated ? 1 : 0)
+        ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe(2);
+})->with(['matching', 'early', 'delayed', 'short', 'pending', 'existing', 'independent', 'advanced', 'interrupted', 'completion', 'subscription', 'profile', 'customer', 'environment']);
 
 function mollieSubscriptionNoticeMail(object $ctx): EmailService
 {
@@ -681,8 +692,12 @@ test('three successive Mollie receipts advance native expiry and a later discrep
     $ctx->di['event_dispatcher']->addListener(AfterAdminInvoicePaymentReceivedEvent::class, static function ($event) use (&$paid): void {
         $paid[] = $event->invoiceId;
     });
-    foreach (['2025-01-15' => '2025-02-15', '2025-02-15' => '2025-03-15', '2025-03-15' => '2025-04-15'] as $term => $next) {
-        $tx = mollieRenewalCallback($ctx, 'tr_term' . substr($term, 5, 2), $term);
+    foreach ([
+        ['2025-01-13', '2025-01-15', '2025-02-15'],
+        ['2025-02-17', '2025-02-15', '2025-03-15'],
+        ['2025-03-15', '2025-03-15', '2025-04-15'],
+    ] as [$created, $term, $next]) {
+        $tx = mollieRenewalCallback($ctx, 'tr_term' . substr($term, 5, 2), $created);
         $ctx->transactionService->preProcessTransaction($tx);
         $ctx->em->refresh($ctx->order);
         expect($tx->getInvoice()?->getDueAt()?->format('Y-m-d'))->toBe($term)
@@ -690,7 +705,7 @@ test('three successive Mollie receipts advance native expiry and a later discrep
             ->and($ctx->order->getExpiresAt()?->format('Y-m-d'))->toBe($next);
     }
     expect(array_unique($paid))->toHaveCount(3);
-    foreach (['2025-03-15', '2025-04-14', '2025-04-16'] as $date) {
+    foreach (['2025-03-14', '2025-03-15'] as $date) {
         $late = mollieRenewalCallback($ctx, 'tr_unmatched' . substr($date, 5, 2) . substr($date, 8), $date);
         $ctx->transactionService->preProcessTransaction($late);
         expect($late->getInvoice())->toBeNull();

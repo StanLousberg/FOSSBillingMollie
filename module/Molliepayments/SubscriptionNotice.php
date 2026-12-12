@@ -47,7 +47,7 @@ final class SubscriptionNotice
             if (!$subscription instanceof Subscription || !$order instanceof Order || $term === null
                 || $subscription->getRelType() !== 'invoice' || $subscription->getRelId() !== (int) $attempt['invoice_id']
                 || $subscription->getClientId() !== (int) $attempt['client_id']
-                || !(new SubscriptionRenewal($this->di))->matchesTerm($invoice, $order, $subscription, $term)) {
+                || !(new SubscriptionRenewal($this->di))->matchesRenewal($invoice, $order, $subscription)) {
                 return;
             }
             $gateway = $subscription->getPayGateway();
