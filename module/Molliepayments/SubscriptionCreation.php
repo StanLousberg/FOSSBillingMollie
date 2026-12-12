@@ -165,14 +165,14 @@ final class SubscriptionCreation
                 throw new \UnexpectedValueException();
             }
             $status = $this->nativeStatus($remote);
+            $endedAtProvider = $status === 'canceled';
             if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled')) {
                 $this->cancelRemote($client, $request, $sid);
                 $status = 'canceled';
             }
             if ($native !== null) {
                 if ($status === 'canceled') {
-                    $service->confirmCancellationFromGateway($native->getId(), $sid, (int) $gateway->getId());
-                    $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+                    $this->confirmTermination($attempt, $native, $endedAtProvider);
                 } elseif ($native->getStatus() !== $status) {
                     $service->updateStatusForGatewayLink($native->getId(), $sid, (int) $gateway->getId(), $status);
                 }
@@ -193,6 +193,23 @@ final class SubscriptionCreation
             throw new \Payment_Exception('Subscription owner or currency changed.', [], 409);
         }
         $this->createNative($service, $owner, $gateway, $attempt, $request, $sid, $status);
+    }
+
+    public function confirmTermination(array $attempt, \Box\Mod\Invoice\Entity\Subscription $native, bool $notify): void
+    {
+        $service = $this->di['mod_service']('Invoice', 'Subscription');
+        $gatewayId = (int) $attempt['gateway_id'];
+        $sid = $attempt['subscription_id'];
+        if ($notify) {
+            $service->finalizeCancellationFromGateway($native->getId(), $sid, $gatewayId);
+        }
+        $service->confirmCancellationFromGateway($native->getId(), $sid, $gatewayId);
+        if ($notify) {
+            (new SubscriptionNotice($this->di))->terminated($native);
+        }
+        if ($attempt['subscription_terminated_at'] === null) {
+            $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+        }
     }
 
     private function orderEnded(int $orderId): bool

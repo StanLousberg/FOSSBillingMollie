@@ -1,0 +1,6 @@
+{% block subject %}{{ 'Automatic renewal payments have ended'|trans }}{% endblock %}
+
+{% block content %}
+<p>{{ 'Mollie has stopped automatic collection for this subscription. Sign in to review your invoices and pay any outstanding renewal invoice using an available payment method.'|trans }}</p>
+<p><a href="{{ 'login'|url(area: 'client') }}">{{ 'Sign in to your account'|trans }}</a></p>
+{% endblock %}

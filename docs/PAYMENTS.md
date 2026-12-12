@@ -4,7 +4,7 @@ The approved future architecture uses Mollie Subscriptions for payment schedulin
 
 MolliePayments implements one-time Mollie Checkout through FOSSBilling's native invoice gateway interface. It is a development integration, **not a production-ready release**. Automated tests use fake Mollie responses and disposable accounting databases. A real Mollie Test payment and public webhook must also be verified before deployment.
 
-Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. The opt-in disposable Test preview covers Mollie Subscription creation, native registration, receipt processing, cancellation and discrepancy notices. Refunds and chargeback accounting remain outside this phase. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
+Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. The opt-in disposable Test preview covers Mollie Subscription creation, native registration, receipt processing, failure and termination notices, mandate reconciliation, cancellation and discrepancy notices. Refunds and chargeback accounting remain outside this phase. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
 
 ## Enable and validate
 

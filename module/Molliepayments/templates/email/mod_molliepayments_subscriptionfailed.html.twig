@@ -1,0 +1,7 @@
+{% block subject %}{{ 'An automatic renewal payment failed'|trans }}{% endblock %}
+
+{% block content %}
+<p>{{ reason|trans }}</p>
+<p>{{ 'Mollie may retry the payment. Check the invoice status before paying manually.'|trans }}</p>
+<p><a href="{{ ('invoice/' ~ invoice_hash)|url(area: 'client') }}">{{ 'View the renewal invoice'|trans }}</a></p>
+{% endblock %}

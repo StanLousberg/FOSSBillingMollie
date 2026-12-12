@@ -26,7 +26,7 @@ final class SubscriptionRenewal
     }
 
     /** The provider payment was retrieved with this gateway's saved credential. */
-    public function process(Transaction $tx, PayGateway $gateway, Payment $payment, string $environment, string $key): void
+    public function process(Transaction $tx, PayGateway $gateway, Payment $payment, string $environment, string $key, PaymentService $payments): void
     {
         $gatewayId = (int) $gateway->getId();
         $sid = $payment->subscriptionId;
@@ -45,21 +45,21 @@ final class SubscriptionRenewal
         $request = $attempt ? json_decode($attempt['subscription_request'] ?? 'null', true, 512, JSON_THROW_ON_ERROR) : null;
         $method = $payment->method instanceof \BackedEnum ? $payment->method->value : $payment->method;
         $status = $payment->status instanceof \BackedEnum ? $payment->status->value : $payment->status;
+        $failed = in_array($status, ['failed', 'canceled', 'expired'], true);
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
-        if (!$attempt || !is_array($request)
+        if ($environment !== 'test' || !$attempt || !is_array($request)
             || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null
             || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))
             || $tx->getGateway()?->getId() !== $gatewayId
             || ($tx->getTxnId() !== null && $tx->getTxnId() !== $payment->id)
             || $payment->resource !== 'payment' || $sequence !== 'recurring' || $payment->mode !== $environment
             || $payment->customerId !== $request['customer'] || ($payment->profileId ?? null) !== $request['profile']
-            || $payment->mandateId !== $request['mandate']
+            || ($payment->mandateId !== $request['mandate'] && (!$failed || $payment->mandateId !== null))
             || (isset($request['method']) && ($method !== null || $status === 'paid') && $method !== $request['method'])
             || ($attempt['subscription_id'] === null && array_diff_assoc($request['metadata'] ?? [], (array) $payment->metadata) !== [])) {
             throw new \Payment_Exception('Subscription payment does not match the saved Mollie authorization.', [], 409);
         }
         $attempt = AttemptRepository::normalize($attempt);
-        $payments = new PaymentService($this->di);
         $authorized = $payments->assertAuthorization($attempt);
         $payments->assertSettledTransaction($attempt);
         $first = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
@@ -90,7 +90,7 @@ final class SubscriptionRenewal
             || $subscription->getPeriod() !== $authorized['recurring_orders'][0]['period']) {
             throw new \Payment_Exception('Native subscription does not match the saved Mollie authorization.', [], 409);
         }
-        if ($status !== 'paid') {
+        if (!$failed && $status !== 'paid') {
             $tx->setTxnId($payment->id)->setTxnStatus($status)->setStatus(Transaction::STATUS_RECEIVED);
             $em->flush();
 
@@ -98,10 +98,11 @@ final class SubscriptionRenewal
         }
         $paidAt = $this->providerDate($payment->paidAt);
         $createdAt = $this->providerDate($payment->createdAt);
-        $amount = Amount::minor($payment->amount->value);
+        $amount = $failed ? 0 : Amount::minor($payment->amount->value);
         $currency = $payment->amount->currency;
-        if ($paidAt === null || $createdAt === null || $paidAt < $createdAt || $paidAt > new \DateTimeImmutable('+5 minutes')
-            || $amount <= 0 || !preg_match('/^[A-Z]{3}$/D', $currency) || $payment->hasRefunds() || $payment->hasChargebacks()) {
+        if ($createdAt === null || $createdAt > new \DateTimeImmutable('+5 minutes')
+            || (!$failed && ($paidAt === null || $paidAt < $createdAt || $paidAt > new \DateTimeImmutable('+5 minutes')
+                || $amount <= 0 || !preg_match('/^[A-Z]{3}$/D', $currency) || $payment->hasRefunds() || $payment->hasChargebacks()))) {
             throw new \Payment_Exception('Subscription receipt is missing valid paid evidence.', [], 409);
         }
 
@@ -112,7 +113,7 @@ final class SubscriptionRenewal
         }
         try {
             $description = 'Mollie subscription payment ' . $payment->id;
-            $existing = $invoiceService->gatewayReceiptExists($gatewayId, $payment->id, $client, $amount / 100, $description, 'transaction');
+            $existing = !$failed && $invoiceService->gatewayReceiptExists($gatewayId, $payment->id, $client, $amount / 100, $description, 'transaction');
             $target = $tx->getInvoice();
             if (!$existing && $tx->getStatus() !== Transaction::STATUS_PROCESSING) {
                 throw new \Payment_Exception('Native receipt completion has no matching receipt.', [], 409);
@@ -134,8 +135,12 @@ final class SubscriptionRenewal
                     if ($target !== null && $target->getId() !== $source->getId()) {
                         throw new \Payment_Exception('Subscription callback invoice conflicts with its source.', [], 409);
                     }
-                    $target = null;
-                    if ($subscription->getStatus() === 'active' && $order instanceof Order && $order->getClientId() === $client->getId()
+                    $prior = $this->failedRenewal($gatewayId, $sid, $source->getId(), $payment->id, $createdAt);
+                    $target = $prior === false ? null : $em->find(Invoice::class, (int) $prior);
+                    if ($target instanceof Invoice) {
+                        $em->refresh($target);
+                    }
+                    if ($prior === false && $subscription->getStatus() === 'active' && $order instanceof Order && $order->getClientId() === $client->getId()
                         && $order->getPeriod() === $subscription->getPeriod() && $order->getExpiresAt() !== null
                         && !$this->hasPaidRenewal($order, $createdAt)) {
                         $target = $invoiceService->generateRenewalInvoiceForSubscriptionPayment($sid, $client->getId(), $gatewayId, $source->getId(), $tx->getId());
@@ -143,10 +148,35 @@ final class SubscriptionRenewal
                             throw new RetryableCallbackException('Retry subscription receipt on the recovered database connection.');
                         }
                     }
-                    if ($target !== null && !$this->matchesRenewal($target, $order, $subscription)) {
+                    if ($target !== null && (!$order instanceof Order || !$this->matchesRenewal($target, $order, $subscription)
+                        || (!$failed && $prior !== false && $order->getUnpaidInvoiceId() !== $target->getId())
+                        || (!$failed && $subscription->getStatus() !== 'active'))) {
                         $target = null;
                     }
                     $tx->setOriginalInvoiceId($source->getId())->setSId($sid)->setSPeriod($subscription->getPeriod())->setInvoice($target);
+                }
+                if ($failed) {
+                    $tx->setTxnId($payment->id)->setTxnStatus($status)->setAmount('0.00')->setType(\Payment_Transaction::TXTYPE_UNKNOWN)
+                        ->setNote('Verified unsuccessful Mollie subscription payment.');
+                    $em->flush();
+                    $notice = new SubscriptionNotice($this->di);
+                    if ($target instanceof Invoice && $target->getStatus() === Invoice::STATUS_UNPAID) {
+                        try {
+                            $notice->failed($target, $sid, $payment);
+                        } catch (\Throwable) {
+                            throw new RetryableCallbackException('The Mollie subscription failure notice could not be queued. Retry this callback.');
+                        }
+                    }
+                    $payments->reconcileSubscriptionFailure($attempt);
+                    $tx->setStatus(Transaction::STATUS_PROCESSED)->setError(null)->setErrorCode(null);
+                    $em->flush();
+
+                    return;
+                }
+                if ($target !== null && ($subscription->getStatus() === 'canceled'
+                    || (in_array($tx->getTxnStatus(), ['failed', 'canceled', 'expired'], true) && $order?->getUnpaidInvoiceId() !== $target->getId()))) {
+                    $target = null;
+                    $tx->setInvoice(null);
                 }
                 $tx->setTxnId($payment->id)->setTxnStatus('paid')->setType(\Payment_Transaction::TXTYPE_PAYMENT)
                     ->setAmount(Amount::decimal($amount))->setCurrency($currency);
@@ -199,6 +229,41 @@ final class SubscriptionRenewal
         } finally {
             NamedLock::release($db, $lock);
         }
+    }
+
+    /** False means no unresolved failure, null means the earlier term cannot safely be reused. */
+    private function failedRenewal(int $gatewayId, string $sid, int $source, string $paymentId, \DateTimeImmutable $createdAt): int|false|null
+    {
+        $db = $this->di['em']->getConnection();
+        $table = $db->quoteSingleIdentifier('transaction');
+        $scope = 'gateway_id = ? AND s_id = ? AND original_invoice_id = ?';
+        $parameters = [$gatewayId, $sid, $source];
+        $failure = $db->fetchAssociative(
+            "SELECT invoice_id, txn_id FROM {$table} WHERE {$scope} AND txn_status IN ('failed', 'canceled', 'expired')
+             ORDER BY CASE WHEN txn_id = ? THEN 0 ELSE 1 END, id DESC LIMIT 1",
+            [...$parameters, $paymentId],
+        );
+        if ($failure === false) {
+            return false;
+        }
+        if ($failure['invoice_id'] === null) {
+            return null;
+        }
+        $invoiceId = (int) $failure['invoice_id'];
+        // A verified, allocated Mollie receipt closes the failure chain. Independent payment
+        // does not establish that Mollie stopped retrying this term.
+        if ($failure['txn_id'] !== $paymentId) {
+            $receipt = $db->fetchOne(
+                "SELECT created_at FROM {$table} WHERE {$scope} AND invoice_id = ? AND txn_status = 'paid' AND status = 'processed'
+                 AND gateway_completion_state = 0 ORDER BY id LIMIT 1",
+                [...$parameters, $invoiceId],
+            );
+            if ($receipt !== false && $receipt !== null && $createdAt > new \DateTimeImmutable($receipt)) {
+                return false;
+            }
+        }
+
+        return $invoiceId;
     }
 
     private function hasPaidRenewal(Order $order, \DateTimeImmutable $createdAt): bool

@@ -22,6 +22,8 @@ Separate callback processing status from financial outcome. Represent canceled, 
 
 Until core supports this, MolliePayments uses existing `processed` with amount `0.00`, type `unknown`, provider status and an explanatory note. This records handled callbacks without creating revenue or customer credit; third-party reports must not equate processed-row counts with successful payments.
 
+Subscription failures also use native transaction associations for the original subscription invoice and the verified renewal invoice. A native historical renewal resolver could use a provider-supplied cycle or invoice identifier when available. Mollie's documented payment fields do not provide that identifier. The adapter retains ambiguous paid receipts through the native reconciliation path. See [subscription failure and retry handling](SUBSCRIPTIONS_CREATION.md#failed-payments-and-retries).
+
 ## Provider Customer mappings
 
 Issue #7 adds only Mollie-specific Customer identifiers, creation identity and recovery state. These are provider integration responsibilities and do not require core accounting or client lifecycle changes. No generic customer synchronization, consent system or recurring scheduler is implemented. PR #18 consumes the internal Customer service explicitly for consent-based first-payment onboarding and authenticated provider mandate verification. Automatic recurring collection remains disabled.
