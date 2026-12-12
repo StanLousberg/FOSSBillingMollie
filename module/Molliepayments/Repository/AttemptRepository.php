@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Box\Mod\Molliepayments\Repository;
 
+use Box\Mod\Invoice\Repository\InvoiceItemRepository;
 use Box\Mod\Molliepayments\Support\Timestamps;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
@@ -48,6 +49,41 @@ final class AttemptRepository
     public function update(string $id, array $changes): void
     {
         $this->connection->update(self::TABLE, $changes + ['updated_at' => Timestamps::now()], ['id' => $id]);
+    }
+
+    public function subscriptionAttemptsForOrder(int $orderId, string $consentVersion): array
+    {
+        $orderFilter = 'item.rel_id = :reference';
+        $parameters = ['reference' => (string) $orderId, 'consent' => $consentVersion, 'enrollment' => '%"subscription!_enrollment":"1"%'];
+        if (method_exists(InvoiceItemRepository::class, 'normalizedLegacyOrderReference')) {
+            $legacy = InvoiceItemRepository::normalizedLegacyOrderReference($this->connection, 'item.rel_id');
+            $reference = InvoiceItemRepository::orderIdAsReference($this->connection, ':reference');
+            $orderFilter = "(item.order_id = :order_id OR (item.order_id IS NULL AND $legacy = $reference))";
+            $parameters['order_id'] = $orderId;
+        }
+
+        return $this->connection->fetchFirstColumn(
+            "SELECT DISTINCT a.id FROM invoice_item item
+             JOIN molliepayments_attempt a ON a.invoice_id = item.invoice_id
+             WHERE item.type = 'order' AND $orderFilter AND a.environment = 'test'
+               AND a.consent_version = :consent AND a.subscription_terminated_at IS NULL
+               AND a.request LIKE :enrollment ESCAPE '!'",
+            $parameters,
+        );
+    }
+
+    public function subscriptionRecoveryCandidates(string $consentVersion): array
+    {
+        return $this->connection->fetchFirstColumn(
+            "SELECT a.id FROM molliepayments_attempt a
+             LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
+             LEFT JOIN client_order o ON o.id = a.subscription_order_id
+             WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
+               AND a.subscription_request IS NOT NULL AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
+               AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
+             ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",
+            [$consentVersion, Timestamps::now(-300), Timestamps::now(-3600)],
+        );
     }
 
     public function acquire(string $id, string $lease): bool

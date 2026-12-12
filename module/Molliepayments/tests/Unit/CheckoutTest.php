@@ -214,7 +214,7 @@ test('gateway rendering uses a browser navigation without exposing credentials',
     $html = $adapter->getHtml(new stdClass(), $ctx->invoice->getId(), false);
     expect($html)->toContain('window.location.assign', 'https://www.mollie.com/checkout/disposable123')
         ->not->toContain($ctx->key, 'method=', 'api.mollie.com');
-    expect(fn () => $adapter->getHtml(new stdClass(), $ctx->invoice->getId(), true))->toThrow(Payment_Exception::class);
+    expect(fn () => $adapter->getHtml(new stdClass(), 0, true))->toThrow(Payment_Exception::class);
 });
 
 test('invoice-level tax rounding settles without creating a wallet shortfall', function (): void {

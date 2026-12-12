@@ -49,7 +49,7 @@ test('native recurring checkout routes before provider requests or reservation',
     $ctx->order->setStatus($status);
     $ctx->em->flush();
     $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway, $ctx->invoice);
-    expect($adapter->getHtml(new stdClass(), $ctx->invoice->getId(), false))->toContain('/molliepayments/onboarding/' . $ctx->invoice->getId())
+    expect($adapter->getHtml(new stdClass(), $ctx->invoice->getId(), true))->toContain('/molliepayments/onboarding/' . $ctx->invoice->getId())
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty()
         ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_attempt'))->toBe(0);
     $page = $ctx->payments->onboarding($ctx->invoice->getId());

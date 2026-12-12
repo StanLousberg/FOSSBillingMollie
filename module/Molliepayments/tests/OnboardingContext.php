@@ -20,7 +20,7 @@ function mollieOnboarding(object $ctx, bool $initializeOrderPricing = true): obj
         $ctx->em->flush();
     }
     if ($initializeOrderPricing) {
-        $order->setPrice('20.00')->setQuantity(1)->setCurrency('EUR');
+        $order->setPrice((string) $ctx->item->getPrice())->setQuantity(1)->setCurrency('EUR');
         $ctx->em->flush();
     }
     $ctx->services['system']->shouldReceive('getCompany')->byDefault()->andReturn(['name' => 'Example Hosting']);
@@ -29,6 +29,9 @@ function mollieOnboarding(object $ctx, bool $initializeOrderPricing = true): obj
     $ctx->services['product']->shouldReceive('findProductById')->byDefault()->andReturn($product);
     $ctx->services['product']->shouldReceive('getRenewalPromoAdjustments')->byDefault()->andReturn([]);
     $ctx->order = $order;
+    $subscription = new Box\Mod\Invoice\ServiceSubscription();
+    $subscription->setDi($ctx->di);
+    $ctx->services['invoice/subscription'] = $subscription;
     $orderService = new Box\Mod\Order\Service();
     $orderService->setDi($ctx->di);
     $ctx->services['order'] = $orderService;

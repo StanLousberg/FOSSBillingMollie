@@ -15,7 +15,8 @@ final class Compatibility
             \FOSSBilling\Core\Http\PaymentReturn::class => ['createResponse'],
             \Box\Mod\Client\ServiceBalance::class => ['getClientBalanceForUpdate'],
             \Box\Mod\Invoice\ServiceTransaction::class => ['claimForProcessing', 'createAndProcess'],
-            \Box\Mod\Invoice\Service::class => ['lockInvoiceState', 'markAsPaid', 'getPaymentInvoice', 'resolveRenewalLine'],
+            \Box\Mod\Invoice\Service::class => ['lockInvoiceState', 'markAsPaid', 'getPaymentInvoice', 'resolveRenewalLine', 'getOrderIdFromInvoice'],
+            \Box\Mod\Invoice\ServiceSubscription::class => ['getSubscriptionPeriod', 'hasActiveSubscriptionForOrder', 'create'],
             \Box\Mod\Product\Service::class => ['getRenewalPromoAdjustments'],
             \Box\Mod\Invoice\ServicePayGateway::class => ['getPaymentAdapter', 'getSecretFields'],
         ];

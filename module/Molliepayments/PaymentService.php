@@ -17,6 +17,7 @@ use Box\Mod\Molliepayments\Support\Amount;
 use Box\Mod\Molliepayments\Support\Credentials;
 use Box\Mod\Molliepayments\Support\MollieClientFactory;
 use Box\Mod\Molliepayments\Support\PaymentMode;
+use Box\Mod\Order\Entity\Order;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
@@ -30,6 +31,8 @@ final class PaymentService
     private const V3_CONSENT_TEXT = 'I authorize %s to collect future renewal payments for this order through the payment method I select during Mollie checkout. Amounts will be based on the actual renewal invoices.';
     private const LEGACY_CONSENT_TEXT = 'I authorize future automatic collection through Mollie only for renewal invoices of the recurring order identified above. Amounts will be based on the actual invoices. I will complete this first payment using the account or card to authorize. Automatic collection is not enabled by this release.';
     public const CONSENT_TEXT = 'I authorize %s to collect future renewal payments only for the recurring orders listed above through the payment method I select during Mollie checkout. Each order keeps its stated interval; amounts follow actual renewal invoices. One-time products, setup fees and first-invoice discounts are excluded.';
+    private const TEST_SUBSCRIPTION_CONSENT_TEXT = 'I authorize %s to collect fixed card payments through Mollie for future renewals of the listed order at the stated interval. Each scheduled charge equals this invoice total.';
+    private const SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT = 'I authorize %s to collect future renewals of the listed order through Mollie using the recurring payment authorization established by my chosen checkout method. Each scheduled charge equals this invoice total. A bank payment may authorize future SEPA Direct Debit collections.';
 
     private const TERMINAL_STATUSES = ['failed', 'canceled', 'expired'];
 
@@ -83,6 +86,7 @@ final class PaymentService
             $this->assertCheckoutAuthorization($active);
         }
         $scope = $this->recurringScope($invoice);
+        $this->requireSubscriptionTerms($invoice, $scope);
         $context = $this->authorizationContext($invoice, $scope);
         if (($source === 'cart_checkout' || $noticeDigest !== null)
             && ($noticeDigest === null || !hash_equals($this->consentDigest($context), $noticeDigest))) {
@@ -101,9 +105,6 @@ final class PaymentService
             throw new \Payment_Exception('Exactly one MolliePayments gateway must be configured for onboarding.');
         }
         [$gateway, $environment, $key] = $this->gateway((int) $gateways[0]->getId());
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
-            throw new \Payment_Exception('MolliePayments is not enabled for one-time payments.');
-        }
         $this->assertPaymentMode($gateway, 'first');
         if (($active = $this->attempts->active($invoiceId)) !== null) {
             $this->assertCheckoutKind($active, 'first', (int) $gateway->getId(), $environment);
@@ -164,7 +165,7 @@ final class PaymentService
         if ($attempt && in_array($attempt['status'], self::TERMINAL_STATUSES, true)) {
             $status = 'payment_failed';
         }
-        if ($attempt && ($attempt['error'] !== null || $status === 'manual_review')) {
+        if ($attempt && (!in_array($attempt['error'], [null, 'subscription_activation_pending'], true) || $status === 'manual_review')) {
             $status = 'manual_review';
             $canPay = false;
         } elseif ($invoice->getStatus() === Invoice::STATUS_PAID && $status === 'not_started') {
@@ -199,10 +200,14 @@ final class PaymentService
             }
             [$gateway] = $this->gateway((int) $gateways[0]->getId());
             $context = $this->authorizationContext($invoice, $scope);
-            $text = $this->consentText($scope);
+            $text = $context['text'];
         }
         $mode = $this->paymentMode($gateway);
-        $enabled = $gateway->isEnabled() && $gateway->isAllowSingle();
+        $eligible = !$historical && $this->allowsSubscriptionContext($gateway) && $this->subscriptionTerms($invoice, $scope) !== null;
+        $enabled = $gateway->isEnabled();
+        if (!$historical && !$eligible && $mode === PaymentMode::RecurringOnly) {
+            throw new \Payment_Exception('This invoice is ineligible for automatic collection. Choose another payment gateway.', [], 409);
+        }
         $verified = $proof && $attempt['status'] === 'paid' && $attempt['settled_transaction_id'] !== null
             && $status === 'ready' && $attempt['mandate_verified_at'] !== null;
 
@@ -211,13 +216,14 @@ final class PaymentService
             'original_consent_version' => $historical && $proof ? $attempt['consent_version'] : null,
             'consent_accepted_at' => $historical && $proof ? Support\Timestamps::present($attempt['consent_accepted_at']) : null,
             'original_consent_text' => $historical && $proof ? $text : null, 'payment_mode' => $mode->value,
-            'can_authorize' => !$historical && $enabled && $mode->allows('first'), 'can_pay_once' => !$historical && $enabled && $mode->allows('oneoff'),
+            'collection_enabled' => $eligible && ($context['test_subscription'] ?? false) === true,
+            'can_authorize' => $canPay && $eligible && $enabled && $mode->allows('first'), 'can_pay_once' => !$historical && $enabled && $gateway->isAllowSingle() && $mode->allows('oneoff'),
             'invoice_id' => $invoiceId, 'invoice_hash' => $invoice->getHash(), 'status' => $status,
             'amount' => $historical ? Amount::decimal(Amount::minor($attempt['amount'])) : Amount::fromHost($this->invoiceService()->getTotalWithTax($invoice)), 'currency' => $invoice->getCurrency(),
             'can_pay' => $canPay, 'can_resume' => $enabled && !$canPay && $attempt && $attempt['status'] === 'open' && $attempt['error'] === null && $status !== 'manual_review' && $attempt['payment_id'] !== null && $mode->allows($attempt['consent_version'] === null ? 'oneoff' : 'first'),
             'can_verify' => $attempt && $attempt['consent_version'] !== null && $attempt['payment_id'] !== null,
             'scope_hash' => $this->scopeHash($context), 'consent_digest' => $this->consentDigest($context),
-            'consent_notice_text' => sprintf(self::CONSENT_TEXT, $scope['company_name']),
+            'consent_notice_text' => sprintf(($context['subscription_method_choice'] ?? false) ? self::SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT : (($context['test_subscription'] ?? false) ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT), $scope['company_name']),
             'consent_text' => $text, 'consent_version' => self::CONSENT_VERSION];
     }
 
@@ -236,10 +242,41 @@ final class PaymentService
         return $scope + $single + ['company_name' => (string) ($this->di['mod_service']('System')->getCompany()['name'] ?? '')];
     }
 
+    /** Native eligibility plus the exact single-order relation and Mollie interval. */
+    private function subscriptionTerms(Invoice $invoice, ?array $scope): ?array
+    {
+        if ($scope === null || count($scope['recurring_orders']) !== 1 || $scope['one_time_orders'] !== [] || $scope['one_time_lines'] !== []) {
+            return null;
+        }
+        $entry = $scope['recurring_orders'][0];
+        $order = $this->di['em']->find(Order::class, (int) $entry['order_id']);
+        if (!$order instanceof Order || $order->getPromoId() !== null
+            || $this->invoiceService()->getOrderIdFromInvoice((int) $invoice->getId()) !== $order->getId()
+            || ($entry['recurring_amount'] ?? $this->recurringPrice($entry)['recurring_amount']) !== Amount::fromHost($this->invoiceService()->getTotal($invoice))) {
+            return null;
+        }
+        $service = $this->di['mod_service']('Invoice', 'Subscription');
+        $period = $service->getSubscriptionPeriod($invoice);
+        $interval = $period === null ? null : Support\SubscriptionInterval::fromPeriod($period);
+        if ($interval === null || $period !== $order->getPeriod() || $order->getCurrency() !== $invoice->getCurrency()
+            || $service->hasActiveSubscriptionForOrder($order)) {
+            return null;
+        }
+
+        return [$order, $period, $interval];
+    }
+
+    private function requireSubscriptionTerms(Invoice $invoice, array $scope): void
+    {
+        if ($this->subscriptionTerms($invoice, $scope) === null) {
+            throw new \Payment_Exception('This invoice is ineligible for automatic collection. Choose Pay once where available or another payment gateway.', [], 409);
+        }
+    }
+
     /** Read-only composition of the same renewal line and promo resolvers used by Core. */
     private function recurringPrice(array $scope): array
     {
-        $order = $this->di['em']->find(\Box\Mod\Order\Entity\Order::class, (int) $scope['order_id']);
+        $order = $this->di['em']->find(Order::class, (int) $scope['order_id']);
         ['price' => $price, 'line' => $line] = $this->invoiceService()->resolveRenewalLine($order);
         $item = new InvoiceItem();
         $item->setPrice((string) $price)->setQuantity($line['quantity'] ?? $order->getQuantity());
@@ -250,12 +287,12 @@ final class PaymentService
             'recurring_currency' => $order->getCurrency()];
     }
 
-    private function consentText(array $scope, string $version = self::CONSENT_VERSION): string
+    private function consentText(array $scope, string $version = self::CONSENT_VERSION, bool $testSubscription = false, bool $methodChoice = false): string
     {
         if ($version === self::CONSENT_VERSION) {
             $orders = array_map(static fn (array $order): string => 'Order #' . $order['order_id'] . ' (' . $order['order_title'] . '), ' . $order['period_title'], $scope['recurring_orders']);
 
-            return implode('; ', $orders) . '. ' . sprintf(self::CONSENT_TEXT, $scope['company_name']);
+            return implode('; ', $orders) . '. ' . sprintf($methodChoice ? self::SUBSCRIPTION_METHOD_CHOICE_CONSENT_TEXT : ($testSubscription ? self::TEST_SUBSCRIPTION_CONSENT_TEXT : self::CONSENT_TEXT), $scope['company_name']);
         }
         $text = match ($version) {
             'order-collection-v3' => sprintf(self::V3_CONSENT_TEXT, $scope['company_name']),
@@ -273,13 +310,15 @@ final class PaymentService
             throw new \Payment_Exception('Exactly one MolliePayments gateway must be configured for onboarding.');
         }
         [$gateway, $environment] = $this->gateway((int) $gateways[0]->getId());
+        $testSubscription = $this->testSubscriptionEnrollment($gateway);
 
         return ['scope' => $scope, 'invoice_id' => (string) $invoice->getId(), 'client_id' => (string) $invoice->getClientId(),
             'invoice_hash' => $invoice->getHash(), 'amount' => Amount::fromHost($this->invoiceService()->getTotalWithTax($invoice)),
             'currency' => $invoice->getCurrency(), 'taxrate' => $invoice->getTaxrate(),
             'gateway_id' => (string) $gateway->getId(), 'environment' => $environment,
             'payment_mode' => $this->paymentMode($gateway)->value, 'version' => self::CONSENT_VERSION,
-            'text' => $this->consentText($scope)];
+            'text' => $this->consentText($scope, testSubscription: $testSubscription, methodChoice: $testSubscription)]
+            + ($testSubscription ? ['test_subscription' => true, 'subscription_method_choice' => true] : []);
     }
 
     private function scopeHash(array $context): string
@@ -349,7 +388,8 @@ final class PaymentService
                     new \FOSSBilling\Core\Period($order['period']);
                     $previous = (int) $order['order_id'];
                 }
-                if ($previous === 0 || $scope['invalid_references'] !== [] || $attempt['consent_text'] !== $this->consentText($scope)) {
+                if ($previous === 0 || $scope['invalid_references'] !== []
+                    || $attempt['consent_text'] !== $this->consentText($scope, testSubscription: ($context['test_subscription'] ?? false) === true, methodChoice: ($context['subscription_method_choice'] ?? false) === true)) {
                     throw new \UnexpectedValueException();
                 }
 
@@ -397,9 +437,11 @@ final class PaymentService
         $invoice = $this->invoice((int) $attempt['invoice_id']);
         if ($attempt['consent_version'] === self::CONSENT_VERSION) {
             $context = json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
-            if ($this->authorizationContext($invoice, $this->recurringScope($invoice)) !== $context) {
+            $scope = $this->recurringScope($invoice);
+            if ($this->authorizationContext($invoice, $scope) !== $context) {
                 throw new \Payment_Exception('Recurring order authorization changed. Reconciliation required.', [], 409);
             }
+            $this->requireSubscriptionTerms($invoice, $scope);
 
             return;
         }
@@ -415,12 +457,25 @@ final class PaymentService
     }
 
     /** Native gateway entry: authenticated owners choose before any payment reservation. */
-    public function checkoutRoute(int $invoiceId, int $gatewayId): ?string
+    public function checkoutRoute(int $invoiceId, int $gatewayId, bool $subscription = true): ?string
     {
         $invoice = $this->invoice($invoiceId);
         $this->invoiceService()->checkInvoiceAuth($invoice, InvoiceOperation::PAYMENT);
         [$gateway] = $this->gateway($gatewayId);
-        if ($this->paymentMode($gateway) === PaymentMode::OneTimeOnly || Support\RecurringEligibility::scope($this->di['em'], $invoice) === null) {
+        $mode = $this->paymentMode($gateway);
+        if (!$subscription || $mode === PaymentMode::OneTimeOnly) {
+            return $this->checkout($invoiceId, $gatewayId);
+        }
+        if (\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout() && !$gateway->isTestMode() && $gateway->isAllowRecurrent()) {
+            throw new \Payment_Exception('Mollie automatic subscriptions are Test-mode only. Choose a one-time payment or another gateway.', [], 409);
+        }
+        $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
+        $active = $this->attempts->active($invoiceId);
+        if ((!$this->allowsSubscriptionContext($gateway) || $this->subscriptionTerms($invoice, $scope) === null) && ($active['consent_version'] ?? null) === null) {
+            if ($mode === PaymentMode::RecurringOnly) {
+                throw new \Payment_Exception('This invoice is ineligible for automatic collection. Choose another payment gateway.', [], 409);
+            }
+
             return $this->checkout($invoiceId, $gatewayId);
         }
         try {
@@ -431,7 +486,7 @@ final class PaymentService
         if ($identity instanceof Client && (int) $identity->getId() === (int) $invoice->getClientId()) {
             [$gateway] = $this->gateway($gatewayId);
             $gateways = $this->di['em']->getRepository(PayGateway::class)->findBy(['gateway' => 'MolliePayments']);
-            if (count($gateways) !== 1 || !$gateway->isEnabled() || !$gateway->isAllowSingle()) {
+            if (count($gateways) !== 1 || !$gateway->isEnabled()) {
                 throw new \Payment_Exception('Exactly one enabled MolliePayments gateway is required for onboarding.');
             }
 
@@ -475,7 +530,7 @@ final class PaymentService
         return Support\CheckoutUrl::validate($payment->getCheckoutUrl());
     }
 
-    /** GET-only provider recovery: this action can never create another payment. */
+    /** Reverify the original payment and mandate, then provision any eligible subscription. */
     public function reverifyOnboarding(int $invoiceId): array
     {
         $this->ownedInvoice($invoiceId);
@@ -493,7 +548,7 @@ final class PaymentService
             $lease = bin2hex(random_bytes(16));
             if ($this->attempts->acquire($id, $lease)) {
                 try {
-                    $this->verifySettledMandate($this->attempts->find($id), $lease);
+                    $ready = $this->verifySettledMandate($this->attempts->find($id), $lease);
                 } catch (\Payment_Exception $error) {
                     if ($error->getCode() !== 503) {
                         $this->attempts->connection->executeStatement(
@@ -505,6 +560,9 @@ final class PaymentService
                 } finally {
                     $this->attempts->release($id, $lease);
                 }
+                if ($ready) {
+                    $this->trySubscriptionCreation($id);
+                }
             }
         } else {
             // Unsettled payments still require the existing native financial recovery path.
@@ -514,7 +572,7 @@ final class PaymentService
         return $this->onboarding($invoiceId);
     }
 
-    /** Bounded native-cron mandate reads; never enter native transaction processing. */
+    /** Bounded native-cron mandate verification without reprocessing financial transactions. */
     public function retryPendingMandates(): int
     {
         $db = $this->attempts->connection;
@@ -532,6 +590,7 @@ final class PaymentService
                 if (!$this->attempts->acquire($row['id'], $lease)) {
                     continue;
                 }
+                $ready = false;
                 try {
                     $attempt = $this->attempts->find($row['id']);
                     if ($attempt['onboarding_status'] !== 'pending_mandate' || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null) {
@@ -547,7 +606,7 @@ final class PaymentService
                     }
                     // Back off even when the authenticated payment GET cannot complete.
                     $db->update(AttemptRepository::TABLE, ['updated_at' => $now], ['id' => $attempt['id'], 'lease' => $lease]);
-                    $this->verifySettledMandate($attempt, $lease);
+                    $ready = $this->verifySettledMandate($attempt, $lease);
                 } catch (\Payment_Exception $error) {
                     if ($error->getCode() !== 503) {
                         $db->executeStatement("UPDATE molliepayments_attempt SET onboarding_status = 'manual_review', mandate_verified_at = NULL WHERE id = ? AND lease = ? AND onboarding_status = 'pending_mandate'", [$row['id'], $lease]);
@@ -558,6 +617,9 @@ final class PaymentService
                 } finally {
                     $this->attempts->release($row['id'], $lease);
                 }
+                if ($ready) {
+                    $this->trySubscriptionCreation($row['id']);
+                }
             }
         } finally {
             \FOSSBilling\Core\Doctrine\NamedLock::release($db, $lock);
@@ -567,7 +629,7 @@ final class PaymentService
     }
 
     /** Verify an existing successful native settlement, then read the provider; no accounting writes. */
-    private function verifySettledMandate(array $attempt, string $lease): void
+    private function verifySettledMandate(array $attempt, string $lease): bool
     {
         $this->assertSettledTransaction($attempt);
         [, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
@@ -578,7 +640,308 @@ final class PaymentService
         if ($this->validatePayment($attempt, $payment) !== 'paid') {
             throw new \Payment_Exception('Mandate recovery requires an authenticated paid payment.', [], 409);
         }
-        (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment, $lease);
+
+        return (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment, $lease);
+    }
+
+    public function subscriptionStatus(int $gatewayId, string $sid, bool $cancel = false): string
+    {
+        try {
+            [$gateway, $environment, $key] = $this->gateway($gatewayId);
+            $db = $this->attempts->connection;
+            $attempt = $db->fetchAssociative(
+                'SELECT * FROM molliepayments_attempt WHERE subscription_id = ? AND gateway_id = ? AND environment = ?',
+                [$sid, $gatewayId, $environment],
+            );
+            $service = $this->di['mod_service']('Invoice', 'Subscription');
+            $native = $service->getSubscriptionRepository()->findOneBy(['sid' => $sid, 'payGateway' => $gateway]);
+            if ($environment !== 'test' || !$attempt || $attempt['subscription_request'] === null
+                || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null
+                || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))
+                || $native === null || $native->getRelType() !== 'invoice' || $native->getRelId() !== (int) $attempt['invoice_id']
+                || $native->getClientId() !== (int) $attempt['client_id']) {
+                throw new \UnexpectedValueException();
+            }
+            $lock = 'mp:subscription:' . $attempt['id'];
+            if ($db->isTransactionActive() || !\FOSSBilling\Core\Doctrine\NamedLock::acquire($db, $lock, 0)) {
+                throw new \UnexpectedValueException();
+            }
+            try {
+                $status = (new SubscriptionCreation($this->di, $this->attempts))->status($attempt, $this->client($key), $cancel);
+                if ($status === 'canceled') {
+                    $service->confirmCancellationFromGateway($native->getId(), $sid, $gatewayId);
+                    $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Support\Timestamps::now()]);
+                } elseif ($native->getStatus() !== $status) {
+                    $service->updateStatusForGatewayLink($native->getId(), $sid, $gatewayId, $status);
+                }
+
+                return $status;
+            } finally {
+                \FOSSBilling\Core\Doctrine\NamedLock::release($db, $lock);
+            }
+        } catch (\Throwable) {
+            throw new \Payment_Exception('Mollie subscription status could not be verified.', [], 409);
+        }
+    }
+
+    public function provisionActivatedOrder(int $orderId): void
+    {
+        if (!\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+            return;
+        }
+
+        foreach ($this->attempts->subscriptionAttemptsForOrder($orderId, self::CONSENT_VERSION) as $id) {
+            $this->trySubscriptionCreation($id, orderId: $orderId);
+        }
+    }
+
+    public function retrySubscriptionCreation(): void
+    {
+        if ($this->attempts->connection->isTransactionActive()
+            || !method_exists(\Box\Mod\Invoice\ServiceSubscription::class, 'confirmCancellationFromGateway')) {
+            return;
+        }
+
+        foreach ($this->attempts->subscriptionRecoveryCandidates(self::CONSENT_VERSION) as $id) {
+            $this->trySubscriptionCreation($id, reconcile: true);
+        }
+    }
+
+    private function trySubscriptionCreation(string $id, bool $reconcile = false, ?int $orderId = null): void
+    {
+        if (!$reconcile && !\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+            return;
+        }
+        try {
+            $this->provisionSubscription($id, $reconcile, $orderId);
+        } catch (\Throwable $error) {
+            $this->di['logger']->warning('MolliePayments subscription provisioning failed for order {order_id}, attempt {attempt_id}. {reason}', [
+                'order_id' => $orderId, 'attempt_id' => $id,
+                'reason' => $error instanceof \Payment_Exception ? $error->getMessage() : $error::class,
+            ]);
+        }
+    }
+
+    private function subscriptionProgress(array $attempt, string $reason): void
+    {
+        $this->di['logger']->info('MolliePayments subscription for order {order_id}, invoice {invoice_id}, attempt {attempt_id}: {reason}', [
+            'order_id' => $attempt['subscription_order_id'] ?? $this->invoiceService()->getOrderIdFromInvoice((int) $attempt['invoice_id']),
+            'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id'], 'reason' => $reason,
+        ]);
+    }
+
+    /** Test credentials only until callback settlement, cancellation and notices are validated. */
+    public function provisionSubscription(string $id, bool $reconcile = false, ?int $orderId = null): void
+    {
+        $db = $this->attempts->connection;
+        if ($db->isTransactionActive()) {
+            $attempt = $this->attempts->find($id);
+            if (!isset($this->di['job_queue'])) {
+                throw new \Payment_Exception('Native job queue unavailable. Repeat provisioning after activation commits.');
+            }
+            $this->di['job_queue']->enqueue(new Job\ProvisionSubscription($id));
+            $this->subscriptionProgress($attempt, 'Deferred until committed processing by the native worker.');
+
+            return;
+        }
+        $lock = 'mp:subscription:' . $id;
+        // A concurrent trigger may have observed an earlier prerequisite state.
+        if (!\FOSSBilling\Core\Doctrine\NamedLock::acquire($db, $lock)) {
+            throw new \Payment_Exception('Subscription provisioning is busy. Retry the targeted attempt.', [], 503);
+        }
+        try {
+            $attempt = $this->attempts->find($id);
+            if ($attempt['environment'] !== 'test' || $attempt['consent_version'] !== self::CONSENT_VERSION || $attempt['subscription_terminated_at'] !== null) {
+                return;
+            }
+            if ($attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null) {
+                $this->subscriptionProgress($attempt, 'Waiting for native payment settlement.');
+
+                return;
+            }
+
+            $original = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
+            if ($attempt['subscription_request'] !== null && $attempt['error'] !== 'subscription_rejected') {
+                if (!$reconcile && $attempt['subscription_id'] !== null && $this->di['mod_service']('Invoice', 'Subscription')->getSubscriptionRepository()
+                    ->findOneBy(['sid' => $attempt['subscription_id'], 'payGateway' => (int) $attempt['gateway_id'], 'relType' => 'invoice', 'relId' => (int) $attempt['invoice_id']])) {
+                    return;
+                }
+                $this->attempts->update($id, []);
+                [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+                if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
+                    throw new \Payment_Exception('Subscription recovery credential context changed.', [], 409);
+                }
+                (new SubscriptionCreation($this->di, $this->attempts))->recover($attempt, $gateway, $this->client($key));
+
+                return;
+            }
+            if (($original['metadata']['subscription_enrollment'] ?? null) !== '1') {
+                $this->subscriptionProgress($attempt, 'Checkout recorded no subscription enrollment. Use a new eligible checkout with explicit consent.');
+
+                return;
+            }
+            if ($attempt['error'] === 'subscription_rejected') {
+                if (!$reconcile || !\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+                    return;
+                }
+                $this->attempts->update($id, []);
+            }
+            if ((json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR)['test_subscription'] ?? false) !== true) {
+                return;
+            }
+            $invoice = $this->di['em']->find(Invoice::class, (int) $attempt['invoice_id']);
+            if (!$invoice instanceof Invoice) {
+                $this->subscriptionProgress($attempt, 'The original native invoice no longer exists. Review the saved authorization.');
+
+                return;
+            }
+            $this->di['em']->refresh($invoice);
+            if ($invoice->getStatus() !== Invoice::STATUS_PAID) {
+                $this->subscriptionProgress($attempt, 'The native invoice is no longer paid.');
+
+                return;
+            }
+            $nativeOrderId = $this->invoiceService()->getOrderIdFromInvoice((int) $invoice->getId());
+            if ($orderId !== null && $orderId !== $nativeOrderId) {
+                $this->subscriptionProgress($attempt, 'The triggering order does not match the invoice.');
+
+                return;
+            }
+            $order = $nativeOrderId === null ? null : $this->di['em']->find(Order::class, $nativeOrderId);
+            if (!$order instanceof Order) {
+                $this->subscriptionProgress($attempt, 'The original native order no longer exists.');
+
+                return;
+            }
+            $this->di['em']->refresh($order);
+            if (!$this->subscriptionOrderIsActive($order)) {
+                $this->subscriptionProgress($attempt, 'Waiting for an activated order. Native order status is ' . $order->getStatus() . '.');
+
+                return;
+            }
+            $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
+            $terms = $this->subscriptionTerms($invoice, $scope);
+            if ($terms === null) {
+                $this->subscriptionProgress($attempt, 'Native invoice or order is ineligible, or the order already has a subscription.');
+
+                return;
+            }
+            $authorized = $this->assertAuthorization($attempt);
+            if (!$this->subscriptionAuthorizationMatches($invoice, $order, $attempt, $authorized)) {
+                $this->subscriptionProgress($attempt, 'The current order or recurring amount does not match the saved consent.');
+
+                return;
+            }
+            if ($attempt['onboarding_status'] !== 'ready' || $attempt['mandate_verified_at'] === null) {
+                $this->subscriptionProgress($attempt, 'Waiting for a valid mandate. Onboarding status is ' . $attempt['onboarding_status'] . '.');
+
+                return;
+            }
+            $request = $this->subscriptionRequest($invoice, $terms, $attempt);
+            if ($request === null) {
+                $date = $order->getExpiresAt()?->format('Y-m-d');
+                $reason = $date === null || $date <= date('Y-m-d')
+                    ? 'The first collection date is missing or has elapsed. Review the native order expiry.'
+                    : 'Check the original native invoice, order and invoice total.';
+                $this->subscriptionProgress($attempt, $reason);
+
+                return;
+            }
+            [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+            if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
+                throw new \Payment_Exception('Subscription credential context changed.', [], 409);
+            }
+            if (!$gateway->isAllowRecurrent()) {
+                $this->subscriptionProgress($attempt, 'Automatic subscriptions are disabled for the saved gateway. Check Test mode and Allow subscriptions.');
+
+                return;
+            }
+            $this->assertPaymentMode($gateway, 'first');
+            $lease = bin2hex(random_bytes(16));
+            if (!$this->attempts->acquire($id, $lease)) {
+                return;
+            }
+            try {
+                if (!$this->verifySettledMandate($attempt, $lease)) {
+                    $this->subscriptionProgress($attempt, 'Mandate verification is pending or the mandate is invalid.');
+
+                    return;
+                }
+            } finally {
+                $this->attempts->release($id, $lease);
+            }
+            $attempt = $this->attempts->find($id);
+            (new CustomerService($this->di, $this->clientFactory))->withOnboardingCustomer($id, function (array $mapping, MollieApiClient $client, string $lease) use ($attempt, $gateway, $invoice, $order, $terms, $request, $authorized): void {
+                $mandates = new Repository\MandateRepository($this->attempts->connection);
+                $mandate = $mandates->write($mapping, $lease, fn () => $mandates->find($mapping['id'], $attempt['mandate_id']));
+                if ($mandate === null || $mandate['status'] !== 'valid' || $mandate['error'] !== null
+                    || $mandate['revocation'] !== null || !in_array($mandate['method'], ['creditcard', 'directdebit', 'paypal'], true)) {
+                    $this->subscriptionProgress($attempt, 'The saved recurring mandate is unsupported, unavailable, invalid or revoked.');
+
+                    return;
+                }
+                $recheck = function () use ($attempt, $invoice, $order, $terms, $request, $authorized): void {
+                    $this->assertSettledTransaction($attempt);
+                    $this->di['em']->refresh($order);
+                    $currentTerms = $this->subscriptionTerms($invoice, Support\RecurringEligibility::scope($this->di['em'], $invoice));
+                    if ($currentTerms !== $terms || $this->subscriptionRequest($invoice, $terms, $attempt) !== $request
+                        || !$this->subscriptionAuthorizationMatches($invoice, $order, $attempt, $authorized)) {
+                        throw new \Payment_Exception('The order or invoice changed during provisioning.', [], 409);
+                    }
+                };
+                [$currentGateway, $mode, $currentKey] = $this->gateway((int) $gateway->getId());
+                if ($mode !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $currentKey))) {
+                    throw new \Payment_Exception('Subscription credential context changed before creation.', [], 409);
+                }
+                if (!$currentGateway->isAllowRecurrent()) {
+                    $this->subscriptionProgress($attempt, 'Gateway subscription enrollment was disabled during provisioning.');
+
+                    return;
+                }
+                $this->assertPaymentMode($currentGateway, 'first');
+                $adapter = $this->di['mod_service']('Invoice', 'PayGateway')->getPaymentAdapter($currentGateway, $invoice);
+                $request['webhook'] = $this->trustedHostUrl((string) $adapter->getParam('notify_url'));
+                $context = json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
+                if (($context['subscription_method_choice'] ?? false) !== true && $mandate['method'] !== 'creditcard') {
+                    $this->subscriptionProgress($attempt, 'Historical consent only authorizes card subscriptions.');
+
+                    return;
+                }
+                $request['method'] = $mandate['method'];
+                $request['mandate'] = $attempt['mandate_id'];
+                (new SubscriptionCreation($this->di, $this->attempts))->register($attempt, $currentGateway, $order, $mapping, $client, $request, $recheck);
+            });
+        } finally {
+            \FOSSBilling\Core\Doctrine\NamedLock::release($db, $lock);
+        }
+    }
+
+    private function subscriptionAuthorizationMatches(Invoice $invoice, Order $order, array $attempt, array $authorized): bool
+    {
+        return count($authorized['recurring_orders']) === 1 && $authorized['one_time_orders'] === []
+            && (int) $authorized['recurring_orders'][0]['order_id'] === $order->getId()
+            && ($authorized['recurring_orders'][0]['recurring_amount'] ?? null) === Amount::fromHost($this->invoiceService()->getTotal($invoice))
+            && Support\RecurringEligibility::applicability($this->di['em'], $authorized['recurring_orders'], (int) $attempt['client_id'], $attempt['currency'])['applicable_orders'] !== [];
+    }
+
+    private function subscriptionRequest(Invoice $invoice, array $terms, array $attempt): ?array
+    {
+        [$order, $period, $interval] = $terms;
+        $date = $order->getExpiresAt()?->format('Y-m-d');
+        $amount = Amount::fromHost($this->invoiceService()->getTotalWithTax($invoice));
+        if ($invoice->getStatus() !== Invoice::STATUS_PAID || !$this->subscriptionOrderIsActive($order)
+            || $date === null || $date <= date('Y-m-d')
+            || $order->getPromoId() !== null || Amount::minor($amount) <= 0 || Amount::minor($amount) !== Amount::minor($attempt['amount'])) {
+            return null;
+        }
+
+        return ['period' => $period, 'interval' => $interval, 'date' => $date, 'amount' => $amount, 'currency' => Amount::currency($attempt['currency'])];
+    }
+
+    private function subscriptionOrderIsActive(Order $order): bool
+    {
+        return $order->getStatus() === Order::STATUS_ACTIVE && $order->getActivatedAt() !== null
+            && $order->getActivatedAt() <= new \DateTimeImmutable();
     }
 
     public function assertSettledTransaction(array $attempt): void
@@ -648,10 +1011,6 @@ final class PaymentService
         $invoice = $this->invoice($invoiceId);
         $this->invoiceService()->checkInvoiceAuth($invoice, InvoiceOperation::PAYMENT);
         [$gateway, $environment, $key] = $this->gateway($gatewayId);
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
-            throw new \Payment_Exception('MolliePayments is not enabled for one-time payments.');
-        }
-
         $this->assertPaymentMode($gateway, $customer === null ? 'oneoff' : 'first');
         if ($customer !== null && ((int) $customer['gateway_id'] !== $gatewayId || $customer['environment'] !== $environment
             || !hash_equals($customer['credential_fingerprint'], hash_hmac('sha256', $customer['id'], $key)))) {
@@ -745,7 +1104,9 @@ final class PaymentService
                 if ($customer['consent_source'] === 'cart_checkout' && $invoice->getGateway()?->getId() !== $gateway->getId()) {
                     throw new \Payment_Exception('Invoice gateway changed during cart authorization.', [], 409);
                 }
-                if ($this->authorizationContext($invoice, $this->recurringScope($invoice)) !== $customer['consent_scope']) {
+                $scope = $this->recurringScope($invoice);
+                $this->requireSubscriptionTerms($invoice, $scope);
+                if ($this->authorizationContext($invoice, $scope) !== $customer['consent_scope']) {
                     throw new \Payment_Exception('Recurring order changed during authorization. Reload the page.', [], 409);
                 }
             }
@@ -783,10 +1144,12 @@ final class PaymentService
             if ($customer !== null) {
                 $payload['sequenceType'] = 'first';
                 $payload['customerId'] = $customer['customer_id'];
-                $scope = $this->recurringScope($invoice);
                 $context = $customer['consent_scope'];
+                if (($context['test_subscription'] ?? false) === true) {
+                    $payload['metadata']['subscription_enrollment'] = '1';
+                }
                 $payload['metadata'] += ['scope_hash' => $this->scopeHash($context), 'customer_mapping' => $customer['id'], 'profile_id' => $customer['profile_id'], 'consent_version' => self::CONSENT_VERSION, 'consent_source' => $customer['consent_source']];
-                $consent = ['consent_scope' => json_encode($context, JSON_THROW_ON_ERROR), 'consent_version' => self::CONSENT_VERSION, 'consent_text' => $this->consentText($scope),
+                $consent = ['consent_scope' => json_encode($context, JSON_THROW_ON_ERROR), 'consent_version' => self::CONSENT_VERSION, 'consent_text' => $context['text'],
                     'consent_accepted_at' => Support\Timestamps::now(), 'onboarding_status' => 'pending_payment'];
             }
 
@@ -807,6 +1170,21 @@ final class PaymentService
     {
         $paymentId = $data['post']['id'] ?? null;
         $attemptId = $data['get']['attempt_id'] ?? null;
+        if ($attemptId === null && is_string($paymentId) && preg_match('/^tr_[A-Za-z0-9]{1,60}$/D', $paymentId)) {
+            [$gateway, $environment, $key] = $this->gateway($gatewayId);
+            $tx = $this->di['em']->find(Transaction::class, $transactionId);
+            if (!$tx instanceof Transaction || $tx->getGateway()?->getId() !== $gatewayId) {
+                throw new \Payment_Exception('Invalid Mollie callback transaction.', [], 409);
+            }
+            $this->di['em']->refresh($tx);
+            $payment = $this->fetchPayment($paymentId, $key);
+            if ($payment->id !== $paymentId || !preg_match('/^sub_[A-Za-z0-9]{1,124}$/D', $payment->subscriptionId ?? '')) {
+                throw new \Payment_Exception('Invalid Mollie subscription payment callback.', [], 409);
+            }
+            (new SubscriptionRenewal($this->di))->process($tx, $gateway, $payment, $environment, $key);
+
+            return;
+        }
         if (!is_string($paymentId) || !preg_match('/^tr_[A-Za-z0-9]{1,60}$/D', $paymentId)
             || !is_string($attemptId) || !preg_match('/^[a-f0-9]{32}$/D', $attemptId)) {
             throw new \Payment_Exception('Invalid Mollie payment callback.', [], 400);
@@ -875,6 +1253,9 @@ final class PaymentService
             $this->di['event_dispatcher']->dispatch(new AfterAdminInvoicePaymentReceivedEvent((int) $attempt['invoice_id']));
         }
         (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
+        if ($attempt['consent_version'] !== null) {
+            $this->trySubscriptionCreation($attempt['id']);
+        }
     }
 
     /** Caller holds invoice then attempt locks; attach only after authenticated payment verification. */
@@ -1054,6 +1435,7 @@ final class PaymentService
                 description: $payload['description'], amount: new Money($payload['amount']['currency'], $payload['amount']['value']),
                 redirectUrl: $payload['redirectUrl'], webhookUrl: $payload['webhookUrl'],
                 metadata: $payload['metadata'], sequenceType: $payload['sequenceType'], customerId: $payload['customerId'] ?? null,
+                method: $payload['method'] ?? null,
             ));
         });
     }
@@ -1197,14 +1579,32 @@ final class PaymentService
         return PaymentMode::resolve($adapter->getParam('payment_mode'));
     }
 
+    private function allowsSubscriptionContext(PayGateway $gateway): bool
+    {
+        // Older hosts retain the explicit mandate-only flow.
+        return \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()
+            ? $this->testSubscriptionEnrollment($gateway)
+            : $gateway->isAllowSingle();
+    }
+
+    private function testSubscriptionEnrollment(PayGateway $gateway): bool
+    {
+        return \Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()
+            && $gateway->isEnabled() && $gateway->isTestMode() && $gateway->isAllowRecurrent()
+            && $this->paymentMode($gateway)->allows('first');
+    }
+
     private function assertPaymentMode(PayGateway $gateway, string $sequence): void
     {
         $mode = $this->paymentMode($gateway);
-        if (!$gateway->isEnabled() || !$gateway->isAllowSingle()) {
+        if (!$gateway->isEnabled() || ($sequence === 'oneoff' && !$gateway->isAllowSingle())) {
             throw new \Payment_Exception('MolliePayments is not enabled for invoice payments.', [], 409);
         }
         if (!$mode->allows($sequence)) {
-            throw new \Payment_Exception($mode === PaymentMode::RecurringOnly ? 'MolliePayments requires sign-in and explicit authorization for at least one eligible recurring order. One-time-only and unsupported invoices need another payment gateway.' : 'Recurring authorization is disabled for MolliePayments. Choose Pay once or another payment gateway.', [], 409);
+            throw new \Payment_Exception($mode === PaymentMode::RecurringOnly ? 'MolliePayments requires sign-in and explicit authorization for one eligible recurring order. One-time-only and unsupported invoices need another payment gateway.' : 'Recurring authorization is disabled for MolliePayments. Choose Pay once or another payment gateway.', [], 409);
+        }
+        if ($sequence === 'first' && !$this->allowsSubscriptionContext($gateway)) {
+            throw new \Payment_Exception('Automatic enrollment is unavailable for this gateway environment.', [], 409);
         }
     }
 

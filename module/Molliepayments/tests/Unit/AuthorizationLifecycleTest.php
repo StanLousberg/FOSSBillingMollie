@@ -48,7 +48,12 @@ test('native domain activation and renewal pricing do not reinterpret the first 
     $domain = new Product();
     $domain->setType('domain');
     $ctx->services['product']->shouldReceive('findProductById')->andReturn($domain);
-    $ctx->services['product']->shouldReceive('getProductRenewalLineConfig')->with($domain, $ctx->order->getConfig())
+    $renewalConfig = $ctx->order->getConfig();
+    if (method_exists(Box\Mod\Product\Service::class, 'getDomainRenewalConfig')) {
+        $renewalConfig['period'] = '1Y';
+        $ctx->services['product']->shouldReceive('getDomainRenewalConfig')->with($ctx->order)->andReturn($renewalConfig);
+    }
+    $ctx->services['product']->shouldReceive('getProductRenewalLineConfig')->with($domain, $renewalConfig)
         ->andReturn(['price' => '65.00', 'quantity' => 1]);
     $ctx->services['product']->shouldReceive('getProductModuleService')->with($domain)->andReturn(new Box\Mod\Servicedomain\Service());
     $ctx->order->setStatus(Order::STATUS_ACTIVE)->setServiceId(42);
@@ -65,9 +70,10 @@ test('native domain activation and renewal pricing do not reinterpret the first 
 
 test('partial order changes only exclude that original order and never revoke the other order or mandate', function (string $change, string $reason): void {
     $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
     $annual = mollieExtraOrder($ctx, '1Y');
     $annualId = (string) $annual->getId();
-    mollieFirst($ctx);
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
     $evidence = mollieConsentEvidence($ctx);
@@ -106,8 +112,9 @@ test('partial order changes only exclude that original order and never revoke th
 
 test('new client orders and invoice relations never enter a frozen authorization', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $ctx->status = 'paid';
     mollieWebhook($ctx);
     $evidence = mollieConsentEvidence($ctx);
@@ -129,8 +136,9 @@ test('new client orders and invoice relations never enter a frozen authorization
 
 test('known first payments can resume and settle after order lifecycle changes', function (string $change): void {
     $ctx = mollieOnboarding(molliePaymentContext());
-    $annual = mollieExtraOrder($ctx, '1Y');
     mollieFirst($ctx);
+    $annual = mollieExtraOrder($ctx, '1Y');
+    mollieHistoricalScope($ctx);
     $evidence = mollieConsentEvidence($ctx);
     match ($change) {
         'title' => $annual->setTitle('Renamed before settlement'),
@@ -226,6 +234,7 @@ test('legacy wording tampering is rejected without consulting a changed current 
 test('historical amounts retain exact two-decimal identity with SQLite integer affinity', function (string $version): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     $ctx->item->setPrice('12.00');
+    $ctx->order->setPrice('12.00');
     $ctx->em->flush();
     mollieFirst($ctx);
     if ($version !== 'order-collection-v4') {

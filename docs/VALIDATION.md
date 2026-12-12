@@ -541,3 +541,30 @@ Chromium logged in through the native staff form on DDEV Core `a4ef052f1`. The a
 The initial mobile filters occupied the first screen. Collapsing them put both customer rows in view. Screenshots of the revised pages showed wrapped badges, visible modal confirmation and no horizontal page overflow at either width. Filtering a nonexistent mandate produced the empty state. The native pager showed 25 rows on the first mandate page and two on the second. The SDK-faked suites exercise successful revocation, provider rejection, lost responses and concurrent retries.
 
 Final run on the installed host: 734 SQLite/unit tests (7,007 assertions) and 50 MariaDB integration tests (676 assertions) passed. The PHP style dry run found no changes across 73 files. The unit log still contains PHP warnings from incomplete fake SDK error bodies and an uninitialized request-list property in an older client fixture. Production readiness and a fresh public Mollie webhook were outside this validation run.
+
+## Issue #10 native activation provisioning
+
+Genuine DDEV Test checkouts used installed Core `c49d5bb8660e79e828638380eb04cb0a6130074a`, Mollie Hosted Checkout and the public webhook. Fresh disposable orders used €5.00 EUR monthly pricing. The native admin UI showed one subscription row per verified invoice.
+
+| Scenario | Invoice | Order | Observed result |
+| --- | ---: | ---: | --- |
+| Activation before payment callback | 17 | 16 | iDEAL established a SEPA mandate. The paid callback registered the schedule while the invoice task was pending. |
+| Delayed staff activation | 18 | 17 | The paid invoice and verified mandate initially had no schedule. The native staff Activate request verified and registered one while the invoice task was still pending. |
+| Transactional paid-item activation | 19 | 18 | Rollback removed the queued subscription job and left no schedule. Commit left one job, which the native worker processed. |
+| Native queued hosting activation | 20 | 19 | The native paid hosting job rolled back with its transaction. The committed job activated the order and registered a schedule using a loopback WHM fixture and genuine Mollie Test. |
+| Card mandate | 21 | 20 | Mollie's documented Test card established a card mandate and the paid callback registered a schedule. |
+| Final delayed activation repeat | 22 | 21 | The public webhook settled the invoice. Native staff activation registered the schedule with the invoice task still pending. |
+
+Authenticated Mollie GETs confirmed active Test schedules, the original Customer and exact mandate, €5.00 EUR, a one-month interval, the native expiry date of 2027-01-04 and the matching webhook. For invoices 17 through 22, repeated activation events and targeted reconciliation kept the original provider schedule and exactly one native row each. The native worker scenarios ran without an additional Mollie activation scan. The staff workflow succeeded after refreshing the native page when Core rejected stale CSRF nonces. Existing provider schedules were preserved. No Live collection or scheduled real renewal receipt was exercised.
+
+| Automated coverage | Result |
+| --- | --- |
+| Installed Core Unit and SQLite | 849 passed, 8,450 assertions |
+| Installed Core MariaDB | 52 passed, 718 assertions |
+| CI pin `7bc90195a535a03d33b4d0db91f41ba6989dee8a` Unit and SQLite | 785 passed, 64 capability skips, 7,487 assertions |
+| CI pin MariaDB | 51 passed, one native renewal capability skip, 696 assertions |
+| Native Stripe, PayPalEmail and job queue | 329 passed, 1,327 assertions |
+| Native Subscription and invoice item | 137 passed, one PostgreSQL skip, 563 assertions |
+| Final targeted subscription and renewal rerun | 109 passed, 1,605 assertions |
+
+PHP syntax, PHP-CS-Fixer and Git whitespace checks passed.

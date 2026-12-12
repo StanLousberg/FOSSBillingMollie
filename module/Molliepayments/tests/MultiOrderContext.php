@@ -29,3 +29,20 @@ function mollieExtraLine(object $ctx, string $kind): void
     $ctx->em->persist($item);
     $ctx->em->flush();
 }
+
+/** Emulate an existing pre-restriction v4 payment using the fixture provider. */
+function mollieHistoricalScope(object $ctx): void
+{
+    $payments = $ctx->payments;
+    $scope = (new ReflectionMethod($payments, 'recurringScope'))->invoke($payments, $ctx->invoice);
+    $context = (new ReflectionMethod($payments, 'authorizationContext'))->invoke($payments, $ctx->invoice, $scope);
+    $encoded = json_encode($context, JSON_THROW_ON_ERROR);
+    $ctx->payload['metadata']['scope_hash'] = hash('sha256', $encoded);
+    $ctx->payload['amount']['value'] = $context['amount'];
+    $ctx->db->update('molliepayments_attempt', [
+        'consent_scope' => $encoded,
+        'consent_text' => $context['text'],
+        'amount' => $context['amount'],
+        'request' => json_encode($ctx->payload, JSON_THROW_ON_ERROR),
+    ], ['id' => mollieAttempt($ctx)['id']]);
+}
