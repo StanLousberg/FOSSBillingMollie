@@ -100,6 +100,7 @@ final class SubscriptionNotice
         $this->queueOnce(hash('sha256', 'termination:' . $subscription->getPayGateway()->getId() . ':' . $subscription->getSid()), [
             'code' => 'mod_molliepayments_subscriptionterminated',
             'to_client' => $subscription->getClientId(),
+            'subscription_id' => $subscription->getSid(),
         ]);
     }
 

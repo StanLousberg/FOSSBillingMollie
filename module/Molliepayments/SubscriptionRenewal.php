@@ -136,7 +136,7 @@ final class SubscriptionRenewal
                         throw new \Payment_Exception('Subscription callback invoice conflicts with its source.', [], 409);
                     }
                     $prior = $this->failedRenewal($gatewayId, $sid, $source->getId(), $payment->id, $createdAt);
-                    $target = $prior === false ? null : $em->find(Invoice::class, (int) $prior);
+                    $target = is_int($prior) ? $em->find(Invoice::class, $prior) : null;
                     if ($target instanceof Invoice) {
                         $em->refresh($target);
                     }
@@ -156,6 +156,12 @@ final class SubscriptionRenewal
                     $tx->setOriginalInvoiceId($source->getId())->setSId($sid)->setSPeriod($subscription->getPeriod())->setInvoice($target);
                 }
                 if ($failed) {
+                    if ($target === null) {
+                        // A late delivery can only be dated reliably by the authenticated payment.
+                        $ipn = $tx->getIpn() ?? [];
+                        $ipn['mollie_verified_created_at'] = $createdAt->format(DATE_ATOM);
+                        $tx->setIpn($ipn);
+                    }
                     $tx->setTxnId($payment->id)->setTxnStatus($status)->setAmount('0.00')->setType(\Payment_Transaction::TXTYPE_UNKNOWN)
                         ->setNote('Verified unsuccessful Mollie subscription payment.');
                     $em->flush();
@@ -236,34 +242,63 @@ final class SubscriptionRenewal
     {
         $db = $this->di['em']->getConnection();
         $table = $db->quoteSingleIdentifier('transaction');
-        $scope = 'gateway_id = ? AND s_id = ? AND original_invoice_id = ?';
         $parameters = [$gatewayId, $sid, $source];
-        $failure = $db->fetchAssociative(
-            "SELECT invoice_id, txn_id FROM {$table} WHERE {$scope} AND txn_status IN ('failed', 'canceled', 'expired')
-             ORDER BY CASE WHEN txn_id = ? THEN 0 ELSE 1 END, id DESC LIMIT 1",
+        $failures = "t.gateway_id = ? AND t.s_id = ? AND t.original_invoice_id = ? AND t.txn_status IN ('failed', 'canceled', 'expired')";
+        $exact = $db->fetchAssociative(
+            "SELECT t.invoice_id FROM {$table} t WHERE {$failures} AND t.txn_id = ?
+             ORDER BY CASE WHEN t.invoice_id IS NULL THEN 1 ELSE 0 END, t.id LIMIT 1",
             [...$parameters, $paymentId],
         );
-        if ($failure === false) {
+        if ($exact !== false) {
+            return $exact['invoice_id'] === null ? null : (int) $exact['invoice_id'];
+        }
+
+        // Local callback IDs follow delivery order. The native invoice due date orders known terms.
+        $latest = $db->fetchAssociative(
+            "SELECT i.id, i.status FROM {$table} t JOIN invoice i ON i.id = t.invoice_id
+             WHERE {$failures} ORDER BY i.due_at DESC, i.id DESC LIMIT 1",
+            $parameters,
+        );
+        $unbound = $db->fetchAllAssociative("SELECT t.ipn, t.created_at FROM {$table} t WHERE {$failures} AND t.invoice_id IS NULL", $parameters);
+        if ($latest === false && $unbound === []) {
             return false;
         }
-        if ($failure['invoice_id'] === null) {
-            return null;
-        }
-        $invoiceId = (int) $failure['invoice_id'];
-        // A verified, allocated Mollie receipt closes the failure chain. Independent payment
-        // does not establish that Mollie stopped retrying this term.
-        if ($failure['txn_id'] !== $paymentId) {
-            $receipt = $db->fetchOne(
-                "SELECT created_at FROM {$table} WHERE {$scope} AND invoice_id = ? AND txn_status = 'paid' AND status = 'processed'
-                 AND gateway_completion_state = 0 ORDER BY id LIMIT 1",
-                [...$parameters, $invoiceId],
-            );
-            if ($receipt !== false && $receipt !== null && $createdAt > new \DateTimeImmutable($receipt)) {
-                return false;
+        $receipt = $db->fetchOne(
+            "SELECT MAX(created_at) FROM {$table} WHERE gateway_id = ? AND s_id = ? AND original_invoice_id = ?
+             AND invoice_id IS NOT NULL AND txn_status = 'paid' AND status = 'processed' AND gateway_completion_state = 0",
+            $parameters,
+        );
+        $cutoff = is_string($receipt) ? new \DateTimeImmutable($receipt) : null;
+        foreach ($unbound as $failure) {
+            $data = is_string($failure['ipn']) ? json_decode($failure['ipn'], true) : null;
+            $timestamp = $data['mollie_verified_created_at'] ?? null;
+            $failedAt = is_string($timestamp) ? $this->providerDate($timestamp) : null;
+            if ($failedAt === null && is_string($failure['created_at'])) {
+                // Older rows only have the callback arrival time. Allow for provider clock skew.
+                $failedAt = (new \DateTimeImmutable($failure['created_at']))->modify('+5 minutes');
+            }
+            if ($cutoff === null || $failedAt === null || $failedAt > $cutoff) {
+                return null;
             }
         }
 
-        return $invoiceId;
+        if ($cutoff !== null && $createdAt <= $cutoff) {
+            return null;
+        }
+        if ($latest === false) {
+            return false;
+        }
+
+        $invoiceId = (int) $latest['id'];
+        // A verified, allocated Mollie receipt closes this term. Independent payment
+        // does not establish that Mollie stopped retrying.
+        $closed = $latest['status'] === Invoice::STATUS_PAID && $db->fetchOne(
+            "SELECT 1 FROM {$table} WHERE gateway_id = ? AND s_id = ? AND original_invoice_id = ?
+             AND invoice_id = ? AND txn_status = 'paid' AND status = 'processed' AND gateway_completion_state = 0 LIMIT 1",
+            [...$parameters, $invoiceId],
+        );
+
+        return $closed ? false : $invoiceId;
     }
 
     private function hasPaidRenewal(Order $order, \DateTimeImmutable $createdAt): bool

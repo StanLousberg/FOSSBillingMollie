@@ -2,6 +2,6 @@
 
 {% block content %}
 <p>{{ reason|trans }}</p>
-<p>{{ 'Mollie may retry the payment. Check the invoice status before paying manually.'|trans }}</p>
+<p>{{ 'Mollie may still retry this payment automatically. To avoid paying twice, wait for confirmation that automatic collection has ended or contact support before paying this invoice manually.'|trans }}</p>
 <p><a href="{{ ('invoice/' ~ invoice_hash)|url(area: 'client') }}">{{ 'View the renewal invoice'|trans }}</a></p>
 {% endblock %}
