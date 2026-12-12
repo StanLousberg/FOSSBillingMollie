@@ -6,10 +6,16 @@ namespace Box\Mod\Molliepayments;
 
 use Box\Mod\Client\Entity\Client;
 use Box\Mod\Invoice\Entity\Invoice;
+use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Subscription;
+use Box\Mod\Invoice\Entity\Transaction;
+use Box\Mod\Invoice\GatewayChargeAttempts;
+use Box\Mod\Invoice\PendingPayments;
+use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
 use Box\Mod\Molliepayments\Support\Credentials;
 use Box\Mod\Molliepayments\Support\MollieClientFactory;
+use Box\Mod\Molliepayments\Support\PaymentMode;
 use Box\Mod\Order\Entity\Order;
 use Box\Mod\Staff\Entity\Admin;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
@@ -79,29 +85,112 @@ final class SubscriptionNotice
         }
     }
 
-    public function failed(Invoice $invoice, string $sid, Payment $payment): void
+    public function failed(Invoice $invoice, string $sid, Payment $payment, Order $order): void
     {
-        $reason = match ($payment->details->failureReason ?? $payment->details->failureCode ?? null) {
-            'insufficient_funds', 'AM04' => 'Mollie reported insufficient funds. Check the available balance or credit on your payment method.',
-            'expired_card' => 'Mollie reported that your card has expired. Contact support for help with your payment method.',
-            'invalid_mandate', 'MD01' => 'Mollie reported an invalid payment authorization. Contact support for help with your payment method.',
-            default => 'Check your payment method or contact support if you need help.',
-        };
         $this->queueOnce(hash('sha256', 'failure:' . $sid . ':' . $invoice->getId()), [
             'code' => 'mod_molliepayments_subscriptionfailed',
             'to_client' => $invoice->getClientId(),
-            'invoice_hash' => $invoice->getHash(),
-            'reason' => $reason,
-        ]);
+            'service_name' => $order->getTitle(),
+            'event_date' => $payment->failedAt ?? $payment->canceledAt ?? $payment->expiredAt ?? $payment->createdAt,
+        ] + $this->invoiceDetails($invoice) + $this->paymentDetails($payment));
     }
 
-    public function terminated(Subscription $subscription): void
+    public function terminated(Subscription $subscription, array $attempt, ?Payment $failure = null): void
     {
+        $em = $this->di['em'];
+        $order = $em->find(Order::class, (int) $attempt['subscription_order_id']);
+        if (!$order instanceof Order || $order->getClientId() !== $subscription->getClientId()) {
+            $order = null;
+        } else {
+            $em->refresh($order);
+        }
+        $invoiceId = $order?->getUnpaidInvoiceId();
+        $invoice = $invoiceId === null ? null : $em->find(Invoice::class, $invoiceId);
+        if ($invoice === null && $order !== null && isset($failure->id)) {
+            $invoice = $em->getRepository(Transaction::class)->findOneBy([
+                'gateway' => $subscription->getPayGateway(), 'sId' => $subscription->getSid(), 'txnId' => $failure->id,
+            ], ['id' => 'DESC'])?->getInvoice();
+        }
+        if ($invoice instanceof Invoice) {
+            $em->refresh($invoice);
+            if (!$invoice->isIssued() || $invoice->getReplacedByInvoiceId() !== null
+                || !(new SubscriptionRenewal($this->di))->matchesRenewal($invoice, $order, $subscription)) {
+                $invoice = null;
+            }
+        }
+        $details = $this->invoiceDetails($invoice);
+        $manualAvailable = false;
+        $paymentPending = false;
+        if ($details['outstanding'] > 0) {
+            $invoiceId = $invoice->getId();
+            $db = $em->getConnection();
+            $table = $db->quoteSingleIdentifier('transaction');
+            $active = (new AttemptRepository($db))->active($invoiceId);
+            $paymentPending = in_array($active['status'] ?? null, ['creating', 'pending', 'authorized'], true)
+                || PendingPayments::forInvoice($db, $invoiceId) !== null
+                || GatewayChargeAttempts::pending($db, $invoiceId) !== null
+                || (bool) $db->fetchOne(
+                    "SELECT 1 FROM {$table} p WHERE p.gateway_id = ? AND p.s_id = ? AND p.txn_status IN ('open', 'pending', 'authorized')
+                     AND NOT EXISTS (SELECT 1 FROM {$table} f WHERE f.gateway_id = p.gateway_id AND f.s_id = p.s_id
+                         AND f.txn_id = p.txn_id AND f.txn_status IN ('paid', 'failed', 'canceled', 'expired')) LIMIT 1",
+                    [$subscription->getPayGateway()->getId(), $subscription->getSid()],
+                );
+            $gateways = $this->di['mod_service']('Invoice', 'PayGateway');
+            foreach ($em->getRepository(PayGateway::class)->findBy(['enabled' => true, 'allowSingle' => true]) as $gateway) {
+                if ($gateway->getAcceptedCurrencies() !== null && !in_array($invoice->getCurrency(), $gateway->getAcceptedCurrencies(), true)) {
+                    continue;
+                }
+                if ($gateway->getGateway() !== 'MolliePayments'
+                    || PaymentMode::resolve($gateways->getPaymentAdapter($gateway)->getParam('payment_mode'))->allows('oneoff')) {
+                    $manualAvailable = true;
+                    break;
+                }
+            }
+        }
+        $request = json_decode($attempt['subscription_request'] ?? 'null', true, 512, JSON_THROW_ON_ERROR);
         $this->queueOnce(hash('sha256', 'termination:' . $subscription->getPayGateway()->getId() . ':' . $subscription->getSid()), [
             'code' => 'mod_molliepayments_subscriptionterminated',
             'to_client' => $subscription->getClientId(),
-            'subscription_id' => $subscription->getSid(),
-        ]);
+            'service_name' => $order?->getTitle(),
+            'service_number' => (int) $attempt['subscription_order_id'],
+            'event_date' => new \DateTimeImmutable($attempt['subscription_terminated_at'] ?? 'now', new \DateTimeZone('UTC')),
+            'manual_available' => $manualAvailable,
+            'payment_pending' => $paymentPending,
+        ] + $details + ($failure === null ? [
+            'payment_amount' => $request['amount'] ?? null,
+            'payment_currency' => $request['currency'] ?? null,
+            'failure_reason' => null,
+            'failed_collection' => false,
+        ] : $this->paymentDetails($failure)));
+    }
+
+    private function invoiceDetails(?Invoice $invoice): array
+    {
+        $invoices = $this->di['mod_service']('Invoice');
+
+        return [
+            'invoice_number' => $invoice === null ? null : $invoices->toApiSummaryFromEntity($invoice, [])['serie_nr'],
+            'invoice_hash' => $invoice?->getHash(),
+            'invoice_currency' => $invoice?->getCurrency(),
+            'due_date' => $invoice?->getDueAt(),
+            'outstanding' => $invoice?->getStatus() === Invoice::STATUS_UNPAID && $invoice->isIssued()
+                ? Amount::fromHost($invoices->getBalanceDue($invoice)) : '0.00',
+        ];
+    }
+
+    private function paymentDetails(Payment $payment): array
+    {
+        return [
+            'payment_amount' => $payment->amount->value ?? null,
+            'payment_currency' => $payment->amount->currency ?? null,
+            'failed_collection' => true,
+            'failure_reason' => match ($payment->details->failureReason ?? $payment->details->failureCode ?? null) {
+                'insufficient_funds', 'AM04' => 'Mollie reported insufficient funds. Check the available balance or credit on your payment method.',
+                'expired_card' => 'Mollie reported that your card has expired. Contact support for help with your payment method.',
+                'invalid_mandate', 'MD01' => 'Mollie reported an invalid payment authorization. Contact support for help with your payment method.',
+                default => null,
+            },
+        ];
     }
 
     private function queueOnce(string $fingerprint, array $message): void

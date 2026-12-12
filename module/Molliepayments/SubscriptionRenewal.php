@@ -16,6 +16,7 @@ use Box\Mod\Invoice\Repository\InvoiceItemRepository;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
 use Box\Mod\Order\Entity\Order;
+use Doctrine\DBAL\LockMode;
 use FOSSBilling\Core\Doctrine\NamedLock;
 use Mollie\Api\Resources\Payment;
 
@@ -91,7 +92,7 @@ final class SubscriptionRenewal
             throw new \Payment_Exception('Native subscription does not match the saved Mollie authorization.', [], 409);
         }
         if (!$failed && $status !== 'paid') {
-            $tx->setTxnId($payment->id)->setTxnStatus($status)->setStatus(Transaction::STATUS_RECEIVED);
+            $tx->setTxnId($payment->id)->setSId($sid)->setTxnStatus($status)->setStatus(Transaction::STATUS_RECEIVED);
             $em->flush();
 
             return;
@@ -165,15 +166,15 @@ final class SubscriptionRenewal
                     $tx->setTxnId($payment->id)->setTxnStatus($status)->setAmount('0.00')->setType(\Payment_Transaction::TXTYPE_UNKNOWN)
                         ->setNote('Verified unsuccessful Mollie subscription payment.');
                     $em->flush();
-                    $notice = new SubscriptionNotice($this->di);
-                    if ($target instanceof Invoice && $target->getStatus() === Invoice::STATUS_UNPAID) {
+                    $collection = $payments->reconcileSubscriptionFailure($attempt, $payment);
+                    if ($collection !== 'canceled' && $target instanceof Invoice && $order instanceof Order) {
+                        $em->refresh($target);
                         try {
-                            $notice->failed($target, $sid, $payment);
+                            (new SubscriptionNotice($this->di))->failed($target, $sid, $payment, $order);
                         } catch (\Throwable) {
                             throw new RetryableCallbackException('The Mollie subscription failure notice could not be queued. Retry this callback.');
                         }
                     }
-                    $payments->reconcileSubscriptionFailure($attempt);
                     $tx->setStatus(Transaction::STATUS_PROCESSED)->setError(null)->setErrorCode(null);
                     $em->flush();
 
@@ -196,15 +197,23 @@ final class SubscriptionRenewal
                     }
                     throw new \Payment_Exception('Verified subscription receipt requires currency reconciliation.', [], 409);
                 }
-                // Native accounting may combine wallet credit with a short receipt. Leave discrepancies unallocated.
-                if ($target instanceof Invoice && ($target->getCurrency() !== $currency || $target->getStatus() !== Invoice::STATUS_UNPAID
-                    || Amount::minor(Amount::fromHost($invoiceService->getTotalWithTax($target))) !== $amount)) {
+                // Native settlement can use free credit on a short receipt. Only attach
+                // receipts that cover the outstanding balance without that credit.
+                if ($target instanceof Invoice && !$this->coversBalance($target, $amount, $currency)) {
                     $tx->setNote('Verified Mollie subscription payment requires allocation review for invoice #' . $target->getId());
                     $tx->setInvoice(null);
                     $em->flush();
                 }
             }
-            if (!$invoiceService->recordGatewayPayment($tx, $client, $payment->id, $description, 'transaction', (string) $tx->getId())) {
+            $settlementInvoice = $tx->getInvoice();
+            $prepare = $settlementInvoice === null ? null : function () use ($em, $settlementInvoice, $amount, $currency): void {
+                // Core runs this inside its client credit lock and transaction, before recording the receipt.
+                $em->refresh($settlementInvoice, LockMode::PESSIMISTIC_WRITE);
+                if (!$this->coversBalance($settlementInvoice, $amount, $currency)) {
+                    throw new RetryableCallbackException('The renewal invoice changed before settlement. Retry to recheck allocation.');
+                }
+            };
+            if (!$invoiceService->recordGatewayPayment($tx, $client, $payment->id, $description, 'transaction', (string) $tx->getId(), prepareSettlement: $prepare)) {
                 $balances = $em->getRepository(ClientBalance::class);
                 if ($balances->findOneBy(['gatewayTransactionId' => $tx->getId()]) instanceof ClientBalance) {
                     throw new \Payment_Exception('The recorded Mollie payment requires staff reconciliation.', [], 409);
@@ -235,6 +244,16 @@ final class SubscriptionRenewal
         } finally {
             NamedLock::release($db, $lock);
         }
+    }
+
+    private function coversBalance(Invoice $invoice, int $amount, string $currency): bool
+    {
+        if (!$invoice->isIssued() || $invoice->getStatus() !== Invoice::STATUS_UNPAID || $invoice->getCurrency() !== $currency) {
+            return false;
+        }
+        $due = Amount::minor(Amount::fromHost($this->di['mod_service']('Invoice')->getBalanceDue($invoice)));
+
+        return $due > 0 && $amount >= $due;
     }
 
     /** False means no unresolved failure, null means the earlier term cannot safely be reused. */

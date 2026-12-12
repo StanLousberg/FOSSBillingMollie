@@ -492,10 +492,10 @@ test('Live subscription selection cannot start enrollment', function (): void {
     }
     $ctx = mollieOnboarding(molliePaymentContext('live'));
     $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway);
-    expect(fn () => $adapter->getHtml(null, $ctx->invoice->getId(), true))->toThrow(Payment_Exception::class, 'Test-mode only')
-        ->and(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class)
+    expect(fn () => mollieFirst($ctx))->toThrow(Payment_Exception::class)
         ->and($ctx->requests)->toBeEmpty();
-    expect($adapter->getHtml(null, $ctx->invoice->getId(), false))->toContain('https://www.mollie.com/checkout/');
+    expect($adapter->getHtml(null, $ctx->invoice->getId(), true))->toContain('https://www.mollie.com/checkout/')
+        ->and($ctx->payload['sequenceType'])->toBe('oneoff');
 });
 
 test('definite rejection preserves the reservation and permits an authenticated retry', function (): void {

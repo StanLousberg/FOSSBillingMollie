@@ -1,6 +1,34 @@
 {% block subject %}{{ 'Automatic renewal payments have ended'|trans }}{% endblock %}
 
 {% block content %}
-<p>{{ 'Mollie has stopped automatic collection for subscription %subscription%. Sign in to review your invoices and pay any outstanding renewal invoice using an available payment method.'|trans({'%subscription%': subscription_id}) }}</p>
-<p><a href="{{ 'login'|url(area: 'client') }}">{{ 'Sign in to your account'|trans }}</a></p>
+{% if service_name %}
+    <p>{{ 'Automatic collection for %service% ended on %date%.'|trans({'%service%': service_name, '%date%': event_date|format_date}) }}</p>
+{% else %}
+    <p>{{ 'Automatic collection for service #%service% ended on %date%.'|trans({'%service%': service_number, '%date%': event_date|format_date}) }}</p>
+{% endif %}
+{% if payment_amount is not null %}
+    <p>{{ (failed_collection ? 'Attempted payment' : 'Authorized collection amount')|trans }} {{ payment_amount|format_currency(payment_currency) }}</p>
+{% endif %}
+{% if failure_reason %}<p>{{ failure_reason|trans }}</p>{% endif %}
+{% if invoice_number %}
+    <ul>
+        <li>{{ 'Invoice'|trans }} #{{ invoice_number }}</li>
+        <li>{{ 'Outstanding balance'|trans }} {{ outstanding|format_currency(invoice_currency) }}</li>
+        {% if due_date %}<li>{{ 'Invoice due date'|trans }} {{ due_date|format_date }}</li>{% endif %}
+    </ul>
+    {% if outstanding > 0 %}
+        {% if payment_pending %}
+            <p>{{ 'A payment is still in progress. Wait for it to clear before paying again. Contact support if it is still pending near the due date.'|trans }}</p>
+        {% elseif manual_available %}
+            <p>{{ 'Check the current balance before paying. If you already paid or see a charge still clearing, contact support before making another payment. Otherwise, pay any remaining balance by the invoice due date using an available one-time payment method.'|trans }}</p>
+        {% else %}
+            <p>{{ 'There is an outstanding balance. Contact support before the due date for manual payment instructions. Tell us if you already paid or have a payment still clearing.'|trans }}</p>
+        {% endif %}
+    {% else %}
+        <p>{{ 'No payment is due on this invoice.'|trans }}</p>
+    {% endif %}
+    <p><a href="{{ ('invoice/' ~ invoice_hash)|url(area: 'client') }}">{{ 'View the renewal invoice'|trans }}</a></p>
+{% else %}
+    <p>{{ 'There is no outstanding renewal invoice to pay at this time.'|trans }}</p>
+{% endif %}
 {% endblock %}

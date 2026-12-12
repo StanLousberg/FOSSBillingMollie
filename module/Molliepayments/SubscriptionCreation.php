@@ -17,6 +17,7 @@ use Mollie\Api\Http\Requests\CreateSubscriptionRequest;
 use Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest;
 use Mollie\Api\Http\Requests\GetSubscriptionRequest;
 use Mollie\Api\MollieApiClient;
+use Mollie\Api\Resources\Payment;
 use Mollie\Api\Resources\Subscription;
 
 /** @internal Called with the attempt lock and verified Customer lease held. */
@@ -195,7 +196,7 @@ final class SubscriptionCreation
         $this->createNative($service, $owner, $gateway, $attempt, $request, $sid, $status);
     }
 
-    public function confirmTermination(array $attempt, \Box\Mod\Invoice\Entity\Subscription $native, bool $notify): void
+    public function confirmTermination(array $attempt, \Box\Mod\Invoice\Entity\Subscription $native, bool $notify, ?Payment $failure = null): void
     {
         $service = $this->di['mod_service']('Invoice', 'Subscription');
         $gatewayId = (int) $attempt['gateway_id'];
@@ -205,7 +206,7 @@ final class SubscriptionCreation
         }
         $service->confirmCancellationFromGateway($native->getId(), $sid, $gatewayId);
         if ($notify) {
-            (new SubscriptionNotice($this->di))->terminated($native);
+            (new SubscriptionNotice($this->di))->terminated($native, $attempt, $failure);
         }
         if ($attempt['subscription_terminated_at'] === null) {
             $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
