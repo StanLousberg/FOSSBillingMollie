@@ -84,3 +84,13 @@ Issue #10 now follows the native single-order subscription flow. The observed co
 ## Subscription provisioning after native activation
 
 The native order activation event and transactional job queue cover committed subscription provisioning. MolliePayments handles the event directly outside a transaction and enqueues the enrolled attempt through Core when activation is still in a transaction. The native Stripe, PayPalEmail and MolliePayments integrations all register verified schedules through the native subscription service. This flow requires no additional Core hook or billing persistence.
+
+## Validate manual subscription status changes before persistence
+
+On the CI pin and FOSSBilling main at `cbdda86fa`, the native admin `invoice_subscription_update` action delegates to `Invoice\ServiceSubscription::update()`. The service calls the gateway cancellation method when the requested status is `canceled`. Other requested statuses go directly to persistence. There is no subscription update validation hook. The available subscription create and delete events fire after persistence.
+
+Stripe implements immediate and period-end cancellation and uses authenticated provider reads to synchronize subscription status through the native gateway-link methods. PayPalEmail implements cancellation and applies provider cancellation confirmations from its verified IPNs. Its subscription modification IPN updates the amount and period through the native admin API. Neither adapter has a pre-persistence contract for manual status transitions.
+
+Core should expose an optional gateway validator for manual status changes. Invoke it with the current stored subscription identity and status and the requested status before mutating the entity, flushing changes or calling the provider. A validation failure should return an actionable error through the native admin API and leave the full update unapplied. Keep authenticated gateway synchronization and confirmation on their existing paths. A request to cancel should still use the existing gateway cancellation workflow.
+
+MolliePayments would reject every change from `canceled` to another status with a message that a new subscription requires fresh enrollment. It would also reject manual suspension and activation because those edits cannot change the Mollie schedule. Validation would require no Mollie API request. Canceling a single subscription should retain its native record, Customer mandate, consent evidence and receipts.
