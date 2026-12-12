@@ -385,8 +385,13 @@ test('accepted coverage excludes a canceled member or changed currency without w
         ->and(array_column($coverage['excluded_orders'], 'exclusion_reason'))->toBe([$change === 'cancellation' ? 'order_unavailable' : 'currency_changed']);
 })->with(['cancellation', 'currency']);
 
-test('native editable announcement template queues for the billing recipient with an attachment', function (): void {
+test('native editable templates render localized subscription notices and queue once per event', function (string $case): void {
     $ctx = mollieNativeSubscriptionContext();
+    if ($case === 'unallocated') {
+        mollieFirst($ctx);
+        $ctx->status = 'paid';
+        mollieWebhook($ctx);
+    }
     (new SchemaTool($ctx->em))->createSchema(array_map($ctx->em->getClassMetadata(...), [EmailTemplate::class, QueuedEmail::class]));
     $ctx->client->setBillingEmail('billing@example.invalid');
     $ctx->em->flush();
@@ -395,8 +400,12 @@ test('native editable announcement template queues for the billing recipient wit
     $ctx->di['twig_factory'] = new TwigFactory($ctx->di);
     $system = Mockery::mock(Box\Mod\System\Service::class)->makePartial();
     $system->setDi($ctx->di);
+    $system->shouldReceive('getCompany')->andReturn(['name' => 'Example Hosting']);
+    $system->shouldReceive('getParamValue')->byDefault()->andReturnNull();
     $system->shouldReceive('getParamValue')->with('company_email')->andReturn('hosting@example.invalid');
     $system->shouldReceive('getParamValue')->with('company_name')->andReturn('Example Hosting');
+    $system->shouldReceive('getParamValue')->with('invoice_number_padding')->andReturn(5);
+    $system->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
     $ctx->services['system'] = $system;
     $email = new EmailService();
     $email->setDi($ctx->di);
@@ -416,7 +425,70 @@ test('native editable announcement template queues for the billing recipient wit
         ->and($queued->getAttachmentName())->toBe('invoice.pdf')
         ->and($queued->getAttachmentMime())->toBe('application/pdf')
         ->and($queued->getAttachmentContent())->toBe('%PDF-fixture');
-});
+
+    $ctx->services['email'] = $email;
+    $ctx->services['currency'] = new Box\Mod\Currency\Service();
+    $ctx->services['currency']->setDi($ctx->di);
+    $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di);
+    $failure = new Mollie\Api\Resources\Payment(Mollie\Api\MollieApiClient::fake([]));
+    $failure->details = (object) ['failureReason' => 'insufficient_funds'];
+    $failure->amount = new Mollie\Api\Http\Data\Money('EUR', '12.34');
+    $failure->createdAt = '2025-01-15T10:00:00+00:00';
+    $ctx->invoice->setDueAt(new DateTimeImmutable('2025-01-20'));
+    if ($case === 'paid') {
+        $ctx->invoice->setStatus('paid');
+    }
+    $ctx->em->flush();
+    $subscription = mollieNativeRegisterSubscription($ctx);
+    $notice->failed($ctx->invoice, $subscription->getSid(), $failure, $ctx->order);
+    $notice->failed($ctx->invoice, $subscription->getSid(), $failure, $ctx->order);
+    if ($case !== 'paid') {
+        $ctx->invoice->setStatus('paid');
+        $ctx->order->setStatus('active');
+        $ctx->em->flush();
+        $renewal = $ctx->invoiceService->generateForOrder($ctx->order);
+        $ctx->invoiceService->issueInvoice($renewal, ['use_credits' => false]);
+        $renewal->setDueAt(new DateTimeImmutable($case === 'overdue' ? 'yesterday' : 'tomorrow'));
+        $ctx->em->flush();
+        if ($case === 'unallocated') {
+            mollieRenewalAttempt($ctx, date('Y-m-d'));
+            $receipt = mollieRenewalCallback($ctx, 'tr_shortBeforeTermination', date('Y-m-d'), '10.00');
+            $ctx->transactionService->preProcessTransaction($receipt);
+            expect($receipt->getInvoice())->toBeNull()->and(mollieBalance($ctx))->toBe(1000)
+                ->and($ctx->invoiceService->getBalanceDue($renewal))->toBe(12.34);
+        } elseif ($case === 'pending') {
+            $ctx->em->persist((new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)
+                ->setSId($subscription->getSid())->setStatus('received')->setTxnId('tr_clearing')->setTxnStatus('pending'));
+        } elseif ($case === 'unavailable') {
+            $ctx->gateway->setAllowSingle(false);
+        }
+        $ctx->em->flush();
+    }
+    $notice->terminated($subscription, ['subscription_order_id' => $ctx->order->getId()], $failure);
+    $notice->terminated($subscription, ['subscription_order_id' => $ctx->order->getId()], $failure);
+    $messages = $ctx->em->getRepository(QueuedEmail::class)->findBy([], ['id' => 'ASC']);
+    expect($messages)->toHaveCount(3)
+        ->and($messages[1]->getSubject())->toBe('An automatic renewal payment failed')
+        ->and($messages[1]->getContent())->toContain('insufficient funds', 'Invoice due date', $ctx->order->getTitle(), $ctx->invoice->getHash())
+        ->and($messages[2]->getSubject())->toBe('Automatic renewal payments have ended')
+        ->and($messages[2]->getContent())->toContain($ctx->order->getTitle(), 'cannot resume automatic collection', 'Future renewal invoices must be paid manually')
+        ->and($messages[2]->getContent())->not->toContain($subscription->getSid(), 'may retry');
+    if ($case === 'paid') {
+        expect($messages[1]->getContent())->toContain('No payment is due')->not->toContain('may retry')
+            ->and($messages[2]->getContent())->toContain('no outstanding renewal invoice');
+    } elseif ($case === 'unallocated') {
+        expect($messages[2]->getContent())->toContain($renewal->getHash(), 'Invoice balance before reconciliation', 'Contact support now to reconcile it before making another payment')
+            ->not->toContain('pay the remaining balance');
+    } else {
+        expect($messages[1]->getContent())->toContain('avoid paying twice', 'up to five additional times', 'cannot confirm a retry date')
+            ->and($messages[2]->getContent())->toContain($renewal->getHash(), match ($case) {
+                'pending' => 'A payment is still in progress',
+                'overdue' => 'pay the remaining balance as soon as possible',
+                'unavailable' => 'Contact support before the due date for manual payment instructions',
+                default => 'using an available one-time payment method',
+            });
+    }
+})->with(['outstanding', 'paid', 'pending', 'unavailable', 'overdue', 'unallocated']);
 
 test('authenticated subscription callback uses native renewal accounting and records each receipt once', function (string $case): void {
     $ctx = mollieNativeSubscriptionContext();
@@ -449,13 +521,17 @@ test('authenticated subscription callback uses native renewal accounting and rec
         'profileId' => $case === 'profile' ? 'pfl_other' : 'pfl_disposable',
         'customerId' => $case === 'customer' ? 'cst_other' : 'cst_disposable',
         'mandateId' => 'mdt_disposable', 'createdAt' => date(DATE_ATOM), 'paidAt' => date(DATE_ATOM),
-        'amount' => ['currency' => 'EUR', 'value' => $case === 'short' ? '10.00' : '12.34'],
+        'amount' => ['currency' => 'EUR', 'value' => match ($case) {
+            'short', 'short-credit', 'partial', 'partial-credit' => '10.00',
+            'over', 'over-credit' => '15.00',
+            default => '12.34',
+        }],
     ]);
     $tx = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('processing');
     $ctx->em->persist($tx);
     $ctx->em->flush();
     $data = ['post' => ['id' => 'tr_renewal']];
-    if (in_array($case, ['independent', 'advanced', 'existing', 'interrupted'], true)) {
+    if (in_array($case, ['independent', 'advanced', 'existing', 'interrupted', 'partial', 'partial-credit'], true)) {
         $prior = $ctx->invoiceService->generateForOrder($ctx->order);
         $ctx->invoiceService->issueInvoice($prior, ['use_credits' => false]);
         if (in_array($case, ['independent', 'advanced'], true)) {
@@ -470,6 +546,20 @@ test('authenticated subscription callback uses native renewal accounting and rec
             $ctx->order->setExpiresAt(new DateTimeImmutable('+1 month'));
             $ctx->em->flush();
         }
+    }
+    if (in_array($case, ['short-credit', 'over-credit'], true)) {
+        $ctx->em->persist((new Box\Mod\Client\Entity\ClientBalance())->setClient($ctx->client)->setAmount('25.00')->setType('deposit'));
+        $ctx->em->flush();
+    }
+    if ($case === 'partial-credit') {
+        mollieCredit($ctx, '3.00');
+        $ctx->em->persist((new InvoiceCredit())->setInvoice($prior)->setClient($ctx->client)->setAmount('3.00'));
+        $ctx->em->flush();
+    }
+    if ($case === 'partial') {
+        $ctx->em->persist((new Box\Mod\Invoice\Entity\Transaction())->setInvoice($prior)
+            ->setStatus('processed')->setType(Payment_Transaction::TXTYPE_PAYMENT)->setAmount('3.00')->setCurrency('EUR'));
+        $ctx->em->flush();
     }
     if (in_array($case, ['subscription', 'profile', 'customer', 'environment'], true)) {
         expect(fn () => $ctx->payments->processTransaction($tx->getId(), $data, $ctx->gateway->getId()))->toThrow(Payment_Exception::class)
@@ -488,6 +578,34 @@ test('authenticated subscription callback uses native renewal accounting and rec
     });
     $tx->setStatus('received')->setIpn($data);
     $ctx->em->flush();
+    if ($case === 'competing') {
+        $invoiceService = $ctx->invoiceService;
+        $interleaved = Mockery::mock(InvoiceService::class)->makePartial();
+        $interleaved->setDi($ctx->di);
+        $interleaved->shouldReceive('recordGatewayPayment')->once()->andReturnUsing(
+            static function ($transaction, ...$args) use ($invoiceService): bool {
+                $invoiceService->markAsPaid($transaction->getInvoice(), false);
+
+                return $invoiceService->recordGatewayPayment($transaction, ...$args);
+            },
+        );
+        $ctx->services['invoice'] = $interleaved;
+        $id = $tx->getId();
+        expect(fn () => $ctx->transactionService->preProcessTransaction($tx))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class, 'changed before settlement');
+        expect((int) $ctx->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(1);
+        $ctx->em = new Doctrine\ORM\EntityManager($ctx->db, $ctx->em->getConfiguration());
+        unset($ctx->di['em']);
+        $ctx->di['em'] = $ctx->em;
+        $ctx->services['invoice'] = $invoiceService;
+        $tx = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
+        $ctx->transactionService->preProcessTransaction($tx);
+        expect($tx->getInvoice())->toBeNull()->and(mollieBalance($ctx))->toBe(1234)
+            ->and($paidEvents)->toBe(1);
+        $ctx->transactionService->preProcessTransaction($tx);
+        expect((int) $ctx->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(2);
+
+        return;
+    }
     if ($case === 'completion') {
         expect(fn () => $ctx->transactionService->preProcessTransaction($tx))->toThrow(RuntimeException::class, 'fixture interrupted native receipt completion')
             ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2);
@@ -509,7 +627,7 @@ test('authenticated subscription callback uses native renewal accounting and rec
 
         return;
     }
-    if (in_array($case, ['matching', 'early', 'delayed', 'short', 'completion'], true)) {
+    if (in_array($case, ['matching', 'early', 'delayed', 'short', 'short-credit', 'over', 'over-credit', 'partial', 'partial-credit', 'completion'], true)) {
         $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('received')->setIpn($data);
         $ctx->em->persist($duplicate);
         $ctx->em->flush();
@@ -520,14 +638,17 @@ test('authenticated subscription callback uses native renewal accounting and rec
     }
     $ctx->transactionService->preProcessTransaction($tx);
 
-    $allocated = in_array($case, ['matching', 'early', 'delayed', 'existing', 'interrupted', 'completion'], true);
+    $allocated = in_array($case, ['matching', 'early', 'delayed', 'existing', 'interrupted', 'completion', 'over', 'over-credit', 'partial', 'partial-credit'], true);
     expect($tx->getOriginalInvoiceId())->toBe($ctx->invoice->getId())
-        ->and(mollieBalance($ctx))->toBe($allocated ? 0 : ($case === 'short' ? 1000 : 1234))
+        ->and(mollieBalance($ctx))->toBe(match ($case) {
+            'over' => 266, 'over-credit' => 2766, 'partial', 'partial-credit' => 66, 'short' => 1000, 'short-credit' => 3500,
+            default => $allocated ? 0 : 1234,
+        })
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2)
         ->and($tx->getInvoice()?->getStatus())->toBe($allocated ? 'paid' : null)
         ->and($paidEvents)->toBe($allocated ? 1 : 0)
         ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe(2);
-})->with(['matching', 'early', 'delayed', 'short', 'pending', 'existing', 'independent', 'advanced', 'interrupted', 'completion', 'subscription', 'profile', 'customer', 'environment']);
+})->with(['matching', 'early', 'delayed', 'short', 'short-credit', 'over', 'over-credit', 'partial', 'partial-credit', 'pending', 'existing', 'independent', 'advanced', 'interrupted', 'completion', 'competing', 'subscription', 'profile', 'customer', 'environment']);
 
 function mollieSubscriptionNoticeMail(object $ctx): EmailService
 {
@@ -588,7 +709,7 @@ test('subscription discrepancies queue only for authorized staff through the nat
         ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(6);
 });
 
-test('native issuance checks the exact Mollie schedule and handles a provider outage without a false discrepancy', function (bool $outage): void {
+test('native issuance compares a shifted Mollie schedule and handles a provider outage without a false discrepancy', function (bool $outage): void {
     $ctx = mollieNativeSubscriptionContext();
     $ctx->invoice->setStatus('paid');
     $ctx->order->setStatus('active');
@@ -620,7 +741,7 @@ test('native issuance checks the exact Mollie schedule and handles a provider ou
                     'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => 'active', 'mode' => 'test',
                     'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable', 'interval' => '1 month',
                     '_links' => ['profile' => ['href' => 'https://api.mollie.com/v2/profiles/pfl_disposable']],
-                    'metadata' => ['subscription_attempt' => $id], 'nextPaymentDate' => $ctx->order->getExpiresAt()->format('Y-m-d'),
+                    'metadata' => ['subscription_attempt' => $id], 'nextPaymentDate' => $ctx->order->getExpiresAt()->modify('+4 days')->format('Y-m-d'),
                     'amount' => ['currency' => 'EUR', 'value' => '12.00'],
                 ]);
             },
@@ -638,10 +759,10 @@ test('native issuance checks the exact Mollie schedule and handles a provider ou
     expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($outage ? 0 : 2);
 })->with([false, true]);
 
-function mollieRenewalCallback(object $ctx, string $id, string $date, string $amount = '12.34'): Box\Mod\Invoice\Entity\Transaction
+function mollieRenewalCallback(object $ctx, string $id, string $date, string $amount = '12.34', string $status = 'paid'): Box\Mod\Invoice\Entity\Transaction
 {
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok([
-        'resource' => 'payment', 'id' => $id, 'status' => 'paid', 'mode' => 'test', 'sequenceType' => 'recurring',
+        'resource' => 'payment', 'id' => $id, 'status' => $status, 'mode' => 'test', 'sequenceType' => 'recurring',
         'subscriptionId' => 'sub_disposable', 'profileId' => 'pfl_disposable', 'customerId' => 'cst_disposable',
         'mandateId' => 'mdt_disposable', 'createdAt' => $date . 'T00:00:00+00:00', 'paidAt' => $date . 'T00:05:00+00:00',
         'amount' => ['currency' => 'EUR', 'value' => $amount],
@@ -783,3 +904,167 @@ test('a callback arriving before native registration is retried after frozen req
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1)
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2);
 })->with([false, true]);
+
+test('failed subscription payments retain the native renewal and reconcile through verified Mollie reads', function (string $case): void {
+    $ctx = mollieNativeSubscriptionContext();
+    mollieFirst($ctx);
+    $ctx->status = 'paid';
+    mollieWebhook($ctx);
+    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable('2025-01-15'));
+    $ctx->em->flush();
+    $subscription = mollieNativeRegisterSubscription($ctx);
+    mollieRenewalAttempt($ctx, '2025-01-15');
+    $items = Mockery::mock(Box\Mod\Invoice\ServiceInvoiceItem::class)->makePartial();
+    $items->setDi($ctx->di);
+    $items->shouldReceive('executeTask')->andReturn(true);
+    $ctx->services['invoice/invoiceitem'] = $items;
+    $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
+
+    $email = Mockery::mock(EmailService::class);
+    $ctx->services['email'] = $email;
+    $email->shouldReceive('sendTemplate')->with(Mockery::on(static fn (array $data): bool => $data['code'] === 'mod_molliepayments_subscriptionfailed'
+        && isset($data['invoice_hash']) && $data['to_client'] === $ctx->client->getId()))->times(match ($case) {
+            'out-of-order' => 2,
+            'terminated', 'shared' => 0,
+            default => 1,
+        })->andReturn(true);
+    if (in_array($case, ['terminated', 'shared'], true)) {
+        $email->shouldReceive('sendTemplate')->with(Mockery::on(static fn (array $data): bool => $data['code'] === 'mod_molliepayments_subscriptionterminated'))->times($case === 'shared' ? 2 : 1)->andReturn(true);
+    }
+    $remote = [
+        'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => in_array($case, ['terminated', 'shared'], true) ? 'canceled' : 'active',
+        'mode' => 'test', 'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable',
+        'metadata' => ['subscription_attempt' => mollieAttempt($ctx)['id']],
+        '_links' => ['profile' => ['href' => 'https://api.mollie.com/v2/profiles/pfl_disposable']],
+        'nextPaymentDate' => '2025-02-19',
+    ];
+    $ctx->responses[Mollie\Api\Http\Requests\GetSubscriptionRequest::class] = $case === 'outage'
+        ? static fn () => throw new RuntimeException('fixture provider unavailable') : Mollie\Api\Fake\MockResponse::ok($remote);
+    if ($case === 'shared') {
+        $ctx->mandateStatus = 'invalid';
+        $siblingId = $ctx->subscriptions->create($ctx->client, $ctx->gateway, [
+            'sid' => 'sub_shared', 'status' => 'active', 'period' => '1M', 'amount' => '12.34',
+            'currency' => 'EUR', 'rel_type' => 'invoice', 'rel_id' => $ctx->invoice->getId(),
+        ]);
+        $sibling = mollieAttempt($ctx);
+        $sibling['id'] = $sibling['idempotency_key'] = str_repeat('b', 32);
+        $sibling['active_invoice'] = $sibling['payment_id'] = $sibling['subscription_order_id'] = null;
+        $sibling['subscription_id'] = 'sub_shared';
+        $sibling['credential_fingerprint'] = hash_hmac('sha256', $sibling['id'], $ctx->key);
+        $request = json_decode($sibling['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
+        $request['metadata']['subscription_attempt'] = $sibling['id'];
+        $sibling['subscription_request'] = json_encode($request, JSON_THROW_ON_ERROR);
+        $row = $ctx->db->fetchAssociative('SELECT * FROM molliepayments_attempt');
+        $ctx->db->insert('molliepayments_attempt', array_replace($row, array_intersect_key($sibling, array_flip([
+            'id', 'idempotency_key', 'active_invoice', 'payment_id', 'subscription_order_id', 'subscription_id', 'credential_fingerprint', 'subscription_request',
+        ]))));
+        $ctx->responses[Mollie\Api\Http\Requests\GetSubscriptionRequest::class] = static function ($pending) use ($remote, $request) {
+            $response = str_ends_with($pending->createPsrRequest()->getUri()->getPath(), '/sub_shared')
+                ? array_replace($remote, ['id' => 'sub_shared', 'metadata' => $request['metadata']])
+                : $remote;
+
+            return Mollie\Api\Fake\MockResponse::ok($response);
+        };
+    }
+    $first = mollieRenewalCallback($ctx, 'tr_firstFailure', '2025-01-15', status: 'failed');
+    if ($case === 'outage') {
+        $id = $first->getId();
+        expect(fn () => $ctx->transactionService->preProcessTransaction($first))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class);
+        $subscription = $ctx->em->find(Subscription::class, $subscription->getId());
+        $ctx->order = $ctx->em->find(Box\Mod\Order\Entity\Order::class, $ctx->order->getId());
+        $ctx->invoice = $ctx->em->find(Invoice::class, $ctx->invoice->getId());
+        $ctx->gateway = $ctx->em->find(PayGateway::class, $ctx->gateway->getId());
+        $first = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
+        expect($first->getStatus())->toBe('received')->and($first->getTxnStatus())->toBe('failed');
+        $ctx->responses[Mollie\Api\Http\Requests\GetSubscriptionRequest::class] = Mollie\Api\Fake\MockResponse::ok($remote);
+    }
+    $ctx->transactionService->preProcessTransaction($first);
+    $renewal = $first->getInvoice();
+    expect($first->getStatus())->toBe('processed')
+        ->and($first->getSId())->toBe('sub_disposable')
+        ->and($renewal?->getStatus())->toBe('unpaid')
+        ->and(mollieBalance($ctx))->toBe(0);
+    $ctx->em->refresh($subscription);
+    expect($subscription->getStatus())->toBe($remote['status']);
+    $ctx->em->refresh($ctx->order);
+    expect($ctx->order->getExpiresAt()->format('Y-m-d'))->toBe('2025-01-15');
+
+    foreach (['tr_firstFailure', 'tr_distinctFailure'] as $id) {
+        $duplicate = mollieRenewalCallback($ctx, $id, '2025-01-16', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($duplicate);
+        expect($duplicate->getInvoice()?->getId())->toBe($renewal->getId());
+    }
+    if (in_array($case, ['terminated', 'shared'], true)) {
+        expect($ctx->db->fetchOne('SELECT subscription_terminated_at FROM molliepayments_attempt WHERE subscription_id = ?', ['sub_disposable']))->not->toBeNull()
+            ->and($ctx->db->fetchOne('SELECT status FROM molliepayments_mandate'))->toBe($case === 'shared' ? 'invalid' : 'valid');
+        if ($case === 'shared') {
+            expect($ctx->em->find(Subscription::class, $siblingId)->getStatus())->toBe('canceled');
+        }
+
+        return;
+    }
+    if ($case === 'out-of-order') {
+        $januaryReceipt = mollieRenewalCallback($ctx, 'tr_januaryReceipt', '2025-01-17');
+        $januaryReceipt->setCreatedAt(new DateTimeImmutable('2025-01-17T01:00:00+00:00'));
+        $ctx->em->flush();
+        $ctx->transactionService->preProcessTransaction($januaryReceipt);
+        expect($januaryReceipt->getInvoice()?->getId())->toBe($renewal->getId());
+        $ctx->order->setExpiresAt(new DateTimeImmutable('2025-02-15'))->setUnpaidInvoiceId(null);
+        $ctx->invoiceService->getInvoiceItemRepository()->findByInvoiceId($renewal->getId())[0]->setStatus(InvoiceItem::STATUS_EXECUTED);
+        $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(44);
+        $ctx->em->flush();
+
+        $february = mollieRenewalCallback($ctx, 'tr_februaryFailure', '2025-02-15', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($february);
+        expect($february->getInvoice()?->getDueAt()->format('Y-m-d'))->toBe('2025-02-15');
+
+        $historical = mollieRenewalCallback($ctx, 'tr_firstFailure', '2025-01-15', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($historical);
+        expect($historical->getInvoice()?->getId())->toBe($renewal->getId());
+        $unseen = mollieRenewalCallback($ctx, 'tr_unseenJanuaryFailure', '2025-01-16', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($unseen);
+        expect($unseen->getInvoice())->toBeNull();
+
+        $retryFailure = mollieRenewalCallback($ctx, 'tr_februaryRetryFailure', '2025-02-16', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($retryFailure);
+        expect($retryFailure->getInvoice()?->getId())->toBe($february->getInvoice()->getId());
+
+        $ctx->invoiceService->markAsPaid($february->getInvoice(), false);
+        $ctx->order->setExpiresAt(new DateTimeImmutable('2025-03-15'))->setUnpaidInvoiceId(null);
+        $ctx->invoiceService->getInvoiceItemRepository()->findByInvoiceId($february->getInvoice()->getId())[0]->setStatus(InvoiceItem::STATUS_EXECUTED);
+        $ctx->em->flush();
+        $replay = mollieRenewalCallback($ctx, 'tr_firstFailure', '2025-01-15', status: 'failed');
+        $ctx->transactionService->preProcessTransaction($replay);
+        $late = mollieRenewalCallback($ctx, 'tr_delayedFebruaryReceipt', '2025-03-16');
+        $ctx->transactionService->preProcessTransaction($late);
+        expect($late->getInvoice())->toBeNull()
+            ->and(mollieBalance($ctx))->toBe(1234)
+            ->and($ctx->em->getRepository(Invoice::class)->count([]))->toBe(3);
+
+        return;
+    }
+    if ($case === 'late') {
+        $ctx->invoiceService->markAsPaid($renewal, false);
+        $ctx->order->setExpiresAt(new DateTimeImmutable('2025-02-15'))->setUnpaidInvoiceId(null);
+        $ctx->invoiceService->getInvoiceItemRepository()->findByInvoiceId($renewal->getId())[0]->setStatus(InvoiceItem::STATUS_EXECUTED);
+        $ctx->em->flush();
+    }
+    foreach (range(1, 2) as $delivery) {
+        $retry = mollieRenewalCallback($ctx, 'tr_verifiedRetry', $case === 'late' ? '2025-02-16' : '2025-01-17');
+        $ctx->transactionService->preProcessTransaction($retry);
+        expect($retry->getInvoice()?->getId())->toBe($case === 'late' || $delivery === 2 ? null : $renewal->getId());
+    }
+    if ($case === 'overlap') {
+        $ctx->order->setExpiresAt(new DateTimeImmutable('2025-02-15'))->setUnpaidInvoiceId(null);
+        $ctx->invoiceService->getInvoiceItemRepository()->findByInvoiceId($renewal->getId())[0]->setStatus(InvoiceItem::STATUS_EXECUTED);
+        $ctx->em->flush();
+        $later = mollieRenewalCallback($ctx, 'tr_overlappingReceipt', '2025-01-19');
+        $ctx->transactionService->preProcessTransaction($later);
+        expect($later->getInvoice())->toBeNull()->and(mollieBalance($ctx))->toBe(1234);
+
+        return;
+    }
+    expect($ctx->em->getRepository(Invoice::class)->count([]))->toBe(2)
+        ->and(mollieBalance($ctx))->toBe($case === 'late' ? 1234 : 0)
+        ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2);
+})->with(['retry', 'late', 'overlap', 'out-of-order', 'outage', 'terminated', 'shared']);
