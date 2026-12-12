@@ -48,7 +48,12 @@ test('native domain activation and renewal pricing do not reinterpret the first 
     $domain = new Product();
     $domain->setType('domain');
     $ctx->services['product']->shouldReceive('findProductById')->andReturn($domain);
-    $ctx->services['product']->shouldReceive('getProductRenewalLineConfig')->with($domain, $ctx->order->getConfig())
+    $renewalConfig = $ctx->order->getConfig();
+    if (method_exists(Box\Mod\Product\Service::class, 'getDomainRenewalConfig')) {
+        $renewalConfig['period'] = '1Y';
+        $ctx->services['product']->shouldReceive('getDomainRenewalConfig')->with($ctx->order)->andReturn($renewalConfig);
+    }
+    $ctx->services['product']->shouldReceive('getProductRenewalLineConfig')->with($domain, $renewalConfig)
         ->andReturn(['price' => '65.00', 'quantity' => 1]);
     $ctx->services['product']->shouldReceive('getProductModuleService')->with($domain)->andReturn(new Box\Mod\Servicedomain\Service());
     $ctx->order->setStatus(Order::STATUS_ACTIVE)->setServiceId(42);

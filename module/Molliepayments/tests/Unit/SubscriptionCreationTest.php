@@ -167,7 +167,9 @@ test('native jobs provision only after the activation transaction commits', func
     $queueClass = FOSSBilling\Core\Jobs\JobQueue::class;
     $transport = new Symfony\Component\Messenger\Bridge\Doctrine\Transport\Connection(['table_name' => $queueClass::TABLE], $ctx->db);
     $transport->setup();
-    $queue = new $queueClass($ctx->em, $jobs->getJobHandlers(static fn () => $module), new Psr\Log\NullLogger());
+    $managerType = (new ReflectionMethod($queueClass, '__construct'))->getParameters()[0]->getType();
+    $manager = (string) $managerType === Closure::class ? static fn () => $ctx->di['em'] : $ctx->em;
+    $queue = new $queueClass($manager, $jobs->getJobHandlers(static fn () => $module), new Psr\Log\NullLogger());
     $ctx->di['job_queue'] = $queue;
 
     $ctx->db->beginTransaction();
