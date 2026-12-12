@@ -22,6 +22,9 @@ use Mollie\Api\Resources\Payment;
 
 final class SubscriptionRenewal
 {
+    public const string UNASSIGNED_RECEIPT_NOTE = 'Verified Mollie subscription payment has no safe renewal invoice for allocation.';
+    public const string INVOICE_ALLOCATION_NOTE = 'Verified Mollie subscription payment requires allocation review for invoice #';
+
     public function __construct(private readonly \Pimple\Container $di)
     {
     }
@@ -188,7 +191,7 @@ final class SubscriptionRenewal
                 $tx->setTxnId($payment->id)->setTxnStatus('paid')->setType(\Payment_Transaction::TXTYPE_PAYMENT)
                     ->setAmount(Amount::decimal($amount))->setCurrency($currency);
                 if ($target === null) {
-                    $tx->setNote('Verified Mollie subscription payment has no safe renewal invoice for allocation.');
+                    $tx->setNote(self::UNASSIGNED_RECEIPT_NOTE);
                 }
                 $em->flush();
                 if ($currency !== $client->getCurrency()) {
@@ -200,7 +203,7 @@ final class SubscriptionRenewal
                 // Native settlement can use free credit on a short receipt. Only attach
                 // receipts that cover the outstanding balance without that credit.
                 if ($target instanceof Invoice && !$this->coversBalance($target, $amount, $currency)) {
-                    $tx->setNote('Verified Mollie subscription payment requires allocation review for invoice #' . $target->getId());
+                    $tx->setNote(self::INVOICE_ALLOCATION_NOTE . $target->getId());
                     $tx->setInvoice(null);
                     $em->flush();
                 }

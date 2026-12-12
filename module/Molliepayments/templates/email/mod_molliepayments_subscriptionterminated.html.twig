@@ -6,6 +6,7 @@
 {% else %}
     <p>{{ 'Automatic collection for service #%service% ended on %date%.'|trans({'%service%': service_number, '%date%': event_date|format_date}) }}</p>
 {% endif %}
+<p>{{ 'This subscription cannot resume automatic collection. Future renewal invoices must be paid manually if you want to keep the service.'|trans }}</p>
 {% if payment_amount is not null %}
     <p>{{ (failed_collection ? 'Attempted payment' : 'Authorized collection amount')|trans }} {{ payment_amount|format_currency(payment_currency) }}</p>
 {% endif %}
@@ -13,14 +14,30 @@
 {% if invoice_number %}
     <ul>
         <li>{{ 'Invoice'|trans }} #{{ invoice_number }}</li>
-        <li>{{ 'Outstanding balance'|trans }} {{ outstanding|format_currency(invoice_currency) }}</li>
+        <li>{{ (receipt_needs_review ? 'Invoice balance before reconciliation' : 'Outstanding balance')|trans }} {{ outstanding|format_currency(invoice_currency) }}</li>
         {% if due_date %}<li>{{ 'Invoice due date'|trans }} {{ due_date|format_date }}</li>{% endif %}
     </ul>
     {% if outstanding > 0 %}
-        {% if payment_pending %}
-            <p>{{ 'A payment is still in progress. Wait for it to clear before paying again. Contact support if it is still pending near the due date.'|trans }}</p>
+        {% if overdue %}
+            <p>{{ 'This invoice is overdue.'|trans }}</p>
+        {% endif %}
+        {% if receipt_needs_review %}
+            <p>{{ 'We received a Mollie payment for this subscription that still needs to be matched to an invoice. Contact support now to reconcile it before making another payment.'|trans }}</p>
+        {% elseif payment_pending %}
+            {% if overdue %}
+                <p>{{ 'A payment is still in progress. Contact support now before making another payment.'|trans }}</p>
+            {% else %}
+                <p>{{ 'A payment is still in progress. Wait for it to clear before paying again. Contact support if it is still pending near the due date.'|trans }}</p>
+            {% endif %}
         {% elseif manual_available %}
-            <p>{{ 'Check the current balance before paying. If you already paid or see a charge still clearing, contact support before making another payment. Otherwise, pay any remaining balance by the invoice due date using an available one-time payment method.'|trans }}</p>
+            <p>{{ 'Check the current balance before paying. If you already paid or see a charge still clearing, contact support before making another payment.'|trans }}</p>
+            {% if overdue %}
+                <p>{{ 'Otherwise, pay the remaining balance as soon as possible using an available one-time payment method.'|trans }}</p>
+            {% else %}
+                <p>{{ 'Otherwise, pay the remaining balance by the invoice due date using an available one-time payment method.'|trans }}</p>
+            {% endif %}
+        {% elseif overdue %}
+            <p>{{ 'Contact support now for manual payment instructions. Tell us if you already paid or have a payment still clearing.'|trans }}</p>
         {% else %}
             <p>{{ 'There is an outstanding balance. Contact support before the due date for manual payment instructions. Tell us if you already paid or have a payment still clearing.'|trans }}</p>
         {% endif %}

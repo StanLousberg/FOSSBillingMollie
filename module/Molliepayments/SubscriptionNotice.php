@@ -121,10 +121,23 @@ final class SubscriptionNotice
         $details = $this->invoiceDetails($invoice);
         $manualAvailable = false;
         $paymentPending = false;
+        $receiptNeedsReview = false;
         if ($details['outstanding'] > 0) {
             $invoiceId = $invoice->getId();
             $db = $em->getConnection();
             $table = $db->quoteSingleIdentifier('transaction');
+            // The canonical native receipt proves money was recorded. A receipt without
+            // reliable term evidence is also a reason to check before requesting payment.
+            $receiptNeedsReview = (bool) $db->fetchOne(
+                "SELECT 1 FROM client_balance r JOIN {$table} t ON t.id = r.gateway_transaction_id
+                 WHERE r.client_id = ? AND r.gateway_receipt_key IS NOT NULL AND r.amount > 0
+                   AND t.gateway_id = ? AND t.s_id = ? AND t.original_invoice_id = ?
+                   AND t.invoice_id IS NULL AND t.txn_status = 'paid' AND t.note IN (?, ?) LIMIT 1",
+                [
+                    $subscription->getClientId(), $subscription->getPayGateway()->getId(), $subscription->getSid(), $subscription->getRelId(),
+                    SubscriptionRenewal::INVOICE_ALLOCATION_NOTE . $invoiceId, SubscriptionRenewal::UNASSIGNED_RECEIPT_NOTE,
+                ],
+            );
             $active = (new AttemptRepository($db))->active($invoiceId);
             $paymentPending = in_array($active['status'] ?? null, ['creating', 'pending', 'authorized'], true)
                 || PendingPayments::forInvoice($db, $invoiceId) !== null
@@ -156,6 +169,8 @@ final class SubscriptionNotice
             'event_date' => new \DateTimeImmutable($attempt['subscription_terminated_at'] ?? 'now', new \DateTimeZone('UTC')),
             'manual_available' => $manualAvailable,
             'payment_pending' => $paymentPending,
+            'receipt_needs_review' => $receiptNeedsReview,
+            'overdue' => $details['due_date'] !== null && $details['due_date'] < new \DateTimeImmutable('today', $details['due_date']->getTimezone()),
         ] + $details + ($failure === null ? [
             'payment_amount' => $request['amount'] ?? null,
             'payment_currency' => $request['currency'] ?? null,

@@ -102,11 +102,11 @@ test('disallowed payment modes explain the required alternative without starting
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty();
 })->with([['recurring_only', 'One-time-only and unsupported invoices need another payment gateway'], ['one_time_only', 'Choose Pay once']]);
 
-test('two different products can pay once without recurring authorization when the gateway allows it', function (string $mode, bool $coreOffersSubscription, bool $mixed): void {
+test('two different products can pay once without recurring authorization when the gateway allows it', function (string $mode, bool $coreOffersSubscription, string $products): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     $ctx->order->setProductId(1);
-    mollieExtraOrder($ctx, null)->setProductId(2);
-    if (!$mixed) {
+    mollieExtraOrder($ctx, $products === 'recurring' ? '1M' : null)->setProductId(2);
+    if ($products === 'one-time') {
         $ctx->order->setPeriod(null);
         $ctx->item->setPeriod(null);
     }
@@ -124,4 +124,4 @@ test('two different products can pay once without recurring authorization when t
     expect($checkout())->toContain('https://www.mollie.com/checkout/')
         ->and($ctx->payload['sequenceType'])->toBe('oneoff')
         ->and($ctx->customerRequests)->toBeEmpty();
-})->with(['both', 'one_time_only', 'recurring_only'])->with([true, false])->with([true, false]);
+})->with(['both', 'one_time_only', 'recurring_only'])->with([true, false])->with(['mixed', 'one-time', 'recurring']);
