@@ -204,3 +204,49 @@ test('subscription recovery backs off temporary reads while definitive provider 
         expect($repo->subscriptionRecoveryCandidates(Box\Mod\Molliepayments\PaymentService::CONSENT_VERSION))->toBe([]);
     }
 })->with([[503, null], [429, null], [403, 'provider_context_conflict'], [422, 'provider_rejected']]);
+
+test('targeted CLI provisioning resumes a blocked enrollment after its prerequisite is restored', function (): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        test()->markTestSkipped('Requires native subscription checkout.');
+    }
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    $ctx->gateway->setAllowRecurrent(false);
+    $ctx->em->flush();
+    mollieProvisionSubscription($ctx);
+    $attempt = mollieAttempt($ctx);
+    expect($attempt['error'])->toBe('subscription_recovery_blocked')
+        ->and($attempt['subscription_request'])->toBeNull()->and($ctx->subscriptionRequests)->toBeEmpty();
+
+    $ctx->gateway->setAllowRecurrent(true);
+    $ctx->em->flush();
+    $ctx->payments->provisionSubscription($attempt['id'], reconcile: true, operator: true);
+    expect(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
+        ->and(mollieAttempt($ctx)['error'])->toBeNull();
+    $ctx->payments->provisionSubscription($attempt['id'], reconcile: true, operator: true);
+    expect(array_map(static fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET']);
+});
+
+test('expired subscription status recovery still appears as a blocked status review', function (): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    mollieFirst($ctx);
+    mollieSubscriptionProvider($ctx);
+    mollieWebhook($ctx);
+    mollieSubscriptionActivate($ctx);
+    mollieProvisionSubscription($ctx);
+    $id = mollieAttempt($ctx)['id'];
+    $ctx->db->update('molliepayments_attempt', [
+        'error' => 'subscription_status_pending', 'subscription_retry_at' => Timestamps::now(-1),
+        'subscription_recovery_started_at' => Timestamps::now(-604801),
+    ], ['id' => $id]);
+    $requests = count($ctx->subscriptionRequests);
+    $ctx->payments->provisionSubscription($id, reconcile: true);
+    $recovery = new RecoveryService($ctx->db);
+    expect(mollieAttempt($ctx)['error'])->toBe('subscription_status_blocked')
+        ->and($recovery->detail('payment', $id, 'subscription_status'))->toHaveKey('reason', 'retry_expired')->toHaveKey('retry_at', null)
+        ->and($recovery->detail('payment', $id, 'provisioning'))->toBeNull()
+        ->and($ctx->subscriptionRequests)->toHaveCount($requests);
+});

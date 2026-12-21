@@ -859,8 +859,9 @@ final class PaymentService
         }
         try {
             $attempt = $this->attempts->find($id);
-            if ($operator && ($attempt['subscription_request'] === null || $attempt['error'] === 'subscription_rejected')) {
-                throw new \Payment_Exception('A saved subscription request with an unresolved provider outcome is required.', [], 409);
+            if ($operator && ($attempt['error'] === 'subscription_rejected'
+                || ($attempt['subscription_request'] === null && $attempt['error'] !== 'subscription_recovery_blocked'))) {
+                throw new \Payment_Exception('A blocked enrollment or saved subscription request with an unresolved outcome is required.', [], 409);
             }
             if ($attempt['environment'] !== 'test' || $attempt['consent_version'] !== self::CONSENT_VERSION || $attempt['subscription_terminated_at'] !== null) {
                 return;
@@ -906,8 +907,14 @@ final class PaymentService
                     return;
                 }
                 if (!$operator && Support\Timestamps::expired($started, 604800)) {
-                    $this->attempts->update($id, ['error' => $attempt['error'] === 'subscription_cancellation_pending'
-                        ? 'subscription_cancel_expired' : 'subscription_recovery_expired']);
+                    $this->attempts->update($id, [
+                        'error' => match ($attempt['error']) {
+                            'subscription_cancellation_pending' => 'subscription_cancel_expired',
+                            'subscription_status_pending' => 'subscription_status_blocked',
+                            default => 'subscription_recovery_expired',
+                        },
+                        'subscription_failure' => 'retry_expired',
+                    ]);
 
                     return;
                 }

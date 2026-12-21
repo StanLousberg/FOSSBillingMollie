@@ -51,7 +51,10 @@
                 <p>{{ 'Check the subscription status in Mollie, then retry cancellation on the matching FOSSBilling subscription. Confirm the provider and native records both show termination.'|trans }}</p>
             {% elseif record.problem in ['provisioning', 'subscription_status'] %}
                 <p>{{ 'Compare the saved invoice and subscription with the Mollie schedule. If the subscription already exists, preserve its original ID and reconcile the native registration using the saved request.'|trans }}</p>
-                {% if record.has_subscription_request and record.reason != 'request_rejected' %}
+                {% if record.reason != 'request_rejected' and (record.has_subscription_request or (not record.scheduled and record.reason != 'retry_expired')) %}
+                    {% if not record.has_subscription_request %}
+                        <p>{{ 'Correct the invoice, order or gateway prerequisite before running this command.'|trans }}</p>
+                    {% endif %}
                     <code class="text-break">php module/Molliepayments/bin/reconcile-subscription.php /path/to/FOSSBilling/src {{ record.id }}</code>
                 {% else %}
                     <p>{{ 'Correct the invoice, order or gateway prerequisite and review the saved authorization before resuming provisioning.'|trans }}</p>
