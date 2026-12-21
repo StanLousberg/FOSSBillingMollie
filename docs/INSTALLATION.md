@@ -154,3 +154,11 @@ After the additive migration, open **Extensions → MolliePayments customers and
 ## Client deletion
 
 Before enabling version 0.3.1, run the module migration command above. It adds the nullable UTC column `deletion_due_at` to the Customer mapping. Existing orphaned mappings are outside this upgrade. Keep the module active and native cron running for cleanup retries. The supported host must dispatch the native before- and after-admin-client-delete events for individual and bulk deletion.
+
+### Upgrade to 0.3.2
+
+Use the module migration command above before allowing callbacks or cron to use the upgraded files. The upgrade adds nullable recovery timestamps, counters and notice markers to the existing attempt and customer mapping tables. It registers the recovery email template through FOSSBilling when absent and preserves existing overrides. Recovery uses the host's Symfony HTTP transport and the existing module SDK. See [recovery validation and operator procedures](VALIDATION.md#molliepayments-recovery).
+
+### Upgrade to 0.3.3
+
+Run the module migration before enabling the upgraded code. This adds nullable subscription failure and recovery incident fields to the existing attempts and discrepancy tables. The migration updates the unedited 0.3.2 recovery email template and preserves administrator overrides and enabled state. Existing unresolved incidents may receive one notice under the new deduplication rules.

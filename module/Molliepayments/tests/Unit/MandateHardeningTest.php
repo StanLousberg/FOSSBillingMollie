@@ -181,7 +181,7 @@ test('cron payment-read outages back off without losing pending mandate state', 
         ->and($ctx->invoice->getStatus())->toBe('paid');
 });
 
-test('native cron processes at most five valid pending attempts per batch', function (): void {
+test('native cron processes one pending attempt per customer per batch', function (): void {
     $ctx = mollieOnboarding(molliePaymentContext());
     $ctx->mandateStatus = 'pending';
     for ($i = 0; $i < 6; ++$i) {
@@ -214,10 +214,11 @@ test('native cron processes at most five valid pending attempts per batch', func
 
         return MockResponse::ok(mollieProviderPayment($ctx));
     };
-    expect($ctx->payments->retryPendingMandates())->toBe(5)
-        ->and($ctx->db->fetchOne("SELECT COUNT(*) FROM molliepayments_attempt WHERE onboarding_status = 'ready'"))->toBe(5)
-        ->and($ctx->payments->retryPendingMandates())->toBe(1)
-        ->and($ctx->payments->retryPendingMandates())->toBe(0)
+    for ($i = 1; $i <= 6; ++$i) {
+        expect($ctx->payments->retryPendingMandates())->toBe(1)
+            ->and($ctx->db->fetchOne("SELECT COUNT(*) FROM molliepayments_attempt WHERE onboarding_status = 'ready'"))->toBe($i);
+    }
+    expect($ctx->payments->retryPendingMandates())->toBe(0)
         ->and(count(array_filter($ctx->requests, static fn ($r) => $r->getMethod() === 'POST')))->toBe(6);
 });
 

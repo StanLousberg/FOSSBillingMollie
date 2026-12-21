@@ -98,7 +98,7 @@ test('provider unavailable during a webhook never changes accounting', function 
     $ctx = molliePaymentContext();
     $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::error(503, 'Private provider failure', $ctx->key);
-    expect(fn () => mollieWebhook($ctx))->toThrow(Payment_Exception::class, 'unavailable')
+    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class, 'unavailable')
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0)
         ->and($ctx->invoice->getStatus())->toBe(Invoice::STATUS_UNPAID);
 });
@@ -215,4 +215,57 @@ test('failed settlement rolls back credit, invoice mutation and attempt guard to
         ->and($ctx->db->fetchOne('SELECT status FROM invoice WHERE id = ?', [$ctx->invoice->getId()]))->toBe('unpaid')
         ->and(mollieAttempt($ctx)['settled_transaction_id'])->toBeNull()
         ->and(mollieAttempt($ctx)['status'])->toBe('paid');
+});
+
+test('native processing retries an unsettled payment after a transient first read', function (int $status): void {
+    $ctx = molliePaymentContext();
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
+    $original = $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class];
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::error($status, 'Private provider error', $ctx->key);
+    $id = $ctx->transactionService->create([
+        'invoice_id' => $ctx->invoice->getId(),
+        'gateway_id' => $ctx->gateway->getId(),
+        'get' => ['invoice_id' => $ctx->invoice->getId(), 'attempt_id' => mollieAttempt($ctx)['id']],
+        'post' => ['id' => 'tr_disposable123'],
+    ]);
+    $tx = $ctx->em->find(Transaction::class, $id);
+    expect(fn () => $ctx->transactionService->preProcessTransaction($tx))
+        ->toThrow(Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class);
+    $tx = $ctx->di['em']->find(Transaction::class, $id);
+    $nativeRetry = class_exists(Box\Mod\Invoice\Exception\RetryableCallbackException::class);
+    expect($tx->getStatus())->toBe($nativeRetry ? Transaction::STATUS_RECEIVED : Transaction::STATUS_ERROR)
+        ->and(mollieAttempt($ctx)['settled_transaction_id'])->toBeNull()
+        ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0);
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = $original;
+    $ctx->status = 'paid';
+    if ($nativeRetry) {
+        $ctx->transactionService->processReceivedATransactions();
+    } else {
+        $ctx->transactionService->preProcessTransaction($tx);
+    }
+    $tx = $ctx->di['em']->find(Transaction::class, $id);
+    expect($tx->getStatus())->toBe(Transaction::STATUS_PROCESSED)
+        ->and((int) mollieAttempt($ctx)['settled_transaction_id'])->toBe($id);
+})->with([429, 503]);
+
+test('callback rate limits apply to subsequent authenticated reads without losing the native retry', function (): void {
+    $ctx = molliePaymentContext();
+    unset($ctx->di['cache']);
+    $ctx->di['cache'] = new Symfony\Component\Cache\Adapter\ArrayAdapter();
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
+    $original = $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class];
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = new class(['status' => 429, 'title' => 'Rate limit', 'detail' => 'Wait'], 429) extends Mollie\Api\Fake\MockResponse {
+        public function createPsrResponse(): Psr\Http\Message\ResponseInterface
+        {
+            return parent::createPsrResponse()->withHeader('Retry-After', '600');
+        }
+    };
+    $retry = Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class;
+    expect(fn () => mollieWebhook($ctx))->toThrow($retry, 'temporarily unavailable');
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = $original;
+    $ctx->status = 'paid';
+    expect(fn () => mollieWebhook($ctx))->toThrow($retry, 'provider wait')
+        ->and(mollieAttempt($ctx)['settled_transaction_id'])->toBeNull();
+    $ctx->di['cache']->clear();
+    expect(mollieWebhook($ctx)->getStatus())->toBe(Transaction::STATUS_PROCESSED);
 });

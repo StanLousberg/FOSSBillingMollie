@@ -76,6 +76,9 @@ class MolliePaymentAttempt
     #[ORM\Column(length: 64, nullable: true)]
     public ?string $error = null;
 
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $creationRetryAt = null;
+
     #[ORM\Column(length: 32, nullable: true)]
     public ?string $consentVersion = null;
 
@@ -112,4 +115,22 @@ class MolliePaymentAttempt
 
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     public ?\DateTimeImmutable $subscriptionTerminatedAt = null;
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $mandateRetryAt = null;
+    #[ORM\Column(type: Types::INTEGER, nullable: true)]
+    public ?int $mandateRetries = null;
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $subscriptionRetryAt = null;
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $subscriptionRecoveryStartedAt = null;
+    #[ORM\Column(type: Types::INTEGER, nullable: true)]
+    public ?int $subscriptionRetries = null;
+
+    #[ORM\Column(length: 32, nullable: true)]
+    public ?string $recoveryNotified = null;
+
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $recoveryNoticeAt = null;
+    #[ORM\Column(length: 40, nullable: true)]
+    public ?string $subscriptionFailure = null;
 }

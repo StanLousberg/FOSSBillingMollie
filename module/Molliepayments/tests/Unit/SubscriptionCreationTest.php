@@ -246,7 +246,7 @@ test('a lost subscription response permits authenticated recovery without a seco
             'count' => 0, '_embedded' => ['subscriptions' => []],
             '_links' => ['self' => ['href' => (string) $pending->createPsrRequest()->getUri()]],
         ]);
-        expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'requires review')
+        expect(fn () => mollieProvisionSubscription($ctx))->toThrow(Payment_Exception::class, 'has not returned a matching subscription')
             ->and(mollieAttempt($ctx)['error'])->toBeNull()
             ->and($ctx->subscriptionRequests)->toHaveCount(1)
             ->and(mollieAttempt($ctx)['subscription_id'])->toBeNull();

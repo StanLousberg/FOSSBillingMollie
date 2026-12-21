@@ -100,15 +100,19 @@ test('mandate templates show a useful empty state for customers with no mappings
 test('additive installation preserves existing payment and customer rows and retains administration on update', function (): void {
     $ctx = mollieAdminMandates(mollieOnboarding(molliePaymentContext()));
     $ctx->adminMandates->synchronize($ctx->mappingId, 7);
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
     $customers = $ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_customer');
     $mandates = $ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_mandate');
     $audit = $ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_mandate_audit');
     $history = mollieMandateHistory($ctx);
+    $ctx->db->executeStatement('ALTER TABLE molliepayments_attempt DROP COLUMN mandate_retry_at');
+    $ctx->db->executeStatement('ALTER TABLE molliepayments_customer DROP COLUMN deletion_started_at');
     $ctx->services['molliepayments']->update();
-    expect($ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_customer'))->toBe($customers)
+    expect($ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_customer'))->toEqual($customers)
         ->and($ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_mandate'))->toBe($mandates)
         ->and($ctx->db->fetchAllAssociative('SELECT * FROM molliepayments_mandate_audit'))->toBe($audit)
-        ->and(mollieMandateHistory($ctx))->toBe($history);
+        ->and(mollieMandateHistory($ctx))->toEqual($history)
+        ->and(mollieAttempt($ctx))->toHaveKey('mandate_retry_at', null);
 });
 
 test('a theme settings override retains precedence while new mandate templates remain available', function (): void {
@@ -175,3 +179,23 @@ test('activation uses native settings authorization and the admin redirect', fun
     $app->shouldReceive('redirect')->once()->with('/extension/settings/molliepayments')->andReturn(new Symfony\Component\HttpFoundation\RedirectResponse('/staff-area/extension/settings/molliepayments'));
     expect($controller->get_settings($app)->getTargetUrl())->toBe('/staff-area/extension/settings/molliepayments');
 })->with([true, false]);
+
+test('recovery overview and detail render safe references with native Twig filters', function (): void {
+    $ctx = mollieAdminMandates(mollieOnboarding(molliePaymentContext()));
+    mollieFirst($ctx);
+    $id = mollieAttempt($ctx)['id'];
+    $ctx->db->update('molliepayments_attempt', ['payment_id' => '<script>provider</script>', 'status' => 'paid'], ['id' => $id]);
+    $recovery = new Box\Mod\Molliepayments\RecoveryService($ctx->db);
+    $twig = mollieMandateTwig($ctx);
+    $overview = $twig->render('mod_molliepayments_recovery.html.twig', ['rows' => $recovery->page(1), 'page' => 1, 'has_next' => false]);
+    $detail = $twig->render('mod_molliepayments_recovery.html.twig', ['record' => $recovery->detail('payment', $id)]);
+    expect($overview)->toContain('Verified payment awaiting settlement', 'table-responsive', '/molliepayments/recovery/payment/' . $id)
+        ->and($detail)->toContain('PAYMENT_ID', 'bin/reconcile.php')
+        ->not->toContain('provider</script>', '&lt;script&gt;provider', $ctx->key, '<form');
+
+    if (getenv('MOLLIEPAYMENTS_RECOVERY_BROWSER')) {
+        $head = '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="vendor.css"><link rel="stylesheet" href="fossbilling.css">';
+        file_put_contents(dirname(__DIR__, 4) . '/.recovery-overview.html', $head . '<main class="container-xl py-3">' . $overview . '</main>');
+        file_put_contents(dirname(__DIR__, 4) . '/.recovery-detail.html', $head . '<main class="container-xl py-3">' . $detail . '</main>');
+    }
+});

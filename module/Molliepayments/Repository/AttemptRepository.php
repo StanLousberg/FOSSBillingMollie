@@ -11,6 +11,8 @@ use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 
 final class AttemptRepository
 {
+    public const ENROLLMENT = "a.environment = 'test' AND a.consent_version = '" . \Box\Mod\Molliepayments\PaymentService::CONSENT_VERSION . "' AND a.status = 'paid' AND a.request LIKE '%\"subscription!_enrollment\":\"1\"%' ESCAPE '!'";
+
     public const TABLE = 'molliepayments_attempt';
 
     public function __construct(public readonly Connection $connection)
@@ -72,18 +74,56 @@ final class AttemptRepository
         );
     }
 
+    public function requestSubscriptionStatusReview(string $id): void
+    {
+        $this->connection->executeStatement(
+            "UPDATE molliepayments_attempt SET error = 'subscription_status_pending', subscription_retry_at = ?
+              WHERE id = ? AND error IS NULL AND subscription_terminated_at IS NULL",
+            [Timestamps::now(300), $id],
+        );
+    }
+
     public function subscriptionRecoveryCandidates(string $consentVersion): array
     {
         return $this->connection->fetchFirstColumn(
-            "SELECT a.id FROM molliepayments_attempt a
-             LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
-             LEFT JOIN client_order o ON o.id = a.subscription_order_id
-             WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
-               AND a.subscription_request IS NOT NULL AND a.settled_transaction_id IS NOT NULL AND a.updated_at < ?
-               AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR a.updated_at < ?)
-             ORDER BY CASE WHEN s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' THEN 0 ELSE 1 END, a.updated_at, a.id LIMIT 5",
-            [$consentVersion, Timestamps::now(-300), Timestamps::now(-3600)],
+            "SELECT id FROM (
+                SELECT a.id, COALESCE(a.subscription_retry_at, a.updated_at) AS due,
+                       ROW_NUMBER() OVER (PARTITION BY a.client_id ORDER BY COALESCE(a.subscription_retry_at, a.updated_at), a.id) AS position_in_customer
+                  FROM molliepayments_attempt a
+                  LEFT JOIN subscription s ON s.sid = a.subscription_id AND s.pay_gateway_id = a.gateway_id AND s.rel_type = 'invoice' AND s.rel_id = a.invoice_id
+                  LEFT JOIN client_order o ON o.id = a.subscription_order_id
+                 WHERE a.environment = 'test' AND a.status = 'paid' AND a.consent_version = ? AND a.subscription_terminated_at IS NULL
+                   AND a.settled_transaction_id IS NOT NULL
+                   AND (a.error IS NULL OR a.error NOT IN ('subscription_recovery_expired', 'subscription_cancel_expired', 'subscription_rejected', 'subscription_cancel_blocked', 'subscription_recovery_blocked', 'subscription_status_blocked'))
+                   AND (a.subscription_retry_at <= ? OR (a.subscription_retry_at IS NULL AND a.updated_at < ?))
+                   AND ((a.subscription_request IS NOT NULL AND (s.id IS NULL OR o.id IS NULL OR o.status = 'canceled' OR s.status = 'canceled'))
+                        OR a.error IN ('subscription_cancellation_pending', 'subscription_status_pending')
+                        OR (a.subscription_request IS NULL AND " . self::ENROLLMENT . '))
+            ) candidates WHERE position_in_customer = 1 ORDER BY due, id LIMIT 5',
+            [$consentVersion, Timestamps::now(), Timestamps::now(-300)],
         );
+    }
+
+    public function extendSubscriptionRetry(string $id, int $retryAfter): void
+    {
+        $attempt = $this->find($id);
+        $due = Timestamps::retryAt((int) $attempt['subscription_retries'], $retryAfter);
+        $this->connection->executeStatement(
+            'UPDATE molliepayments_attempt SET subscription_retry_at = ? WHERE id = ? AND (subscription_retry_at IS NULL OR subscription_retry_at < ?)',
+            [$due, $id, $due],
+        );
+    }
+
+    public function blockSubscriptionRecovery(string $id, string $reason): void
+    {
+        $attempt = $this->find($id);
+        $cancellation = in_array($attempt['error'], ['subscription_cancellation_pending', 'subscription_cancel_expired', 'subscription_cancel_blocked'], true);
+        $this->update($id, [
+            'error' => $cancellation ? 'subscription_cancel_blocked'
+                : (in_array($attempt['error'], ['subscription_status_pending', 'subscription_status_blocked'], true)
+                    ? 'subscription_status_blocked' : 'subscription_recovery_blocked'),
+            'subscription_failure' => $reason,
+        ]);
     }
 
     public function acquire(string $id, string $lease): bool

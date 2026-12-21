@@ -169,7 +169,7 @@ test('FOSSBilling discovers native settings and mandate administration', functio
     $module->setDi($di);
     expect($module->hasSettingsPage())->toBeTrue()
         ->and($module->hasAdminController())->toBeTrue()
-        ->and((new MollieService())->getModulePermissions())->toBe(['manage_settings' => [], 'view_mandates' => [], 'sync_mandates' => [], 'revoke_mandates' => []]);
+        ->and((new MollieService())->getModulePermissions())->toBe(['manage_settings' => [], 'view_mandates' => [], 'view_recovery' => [], 'sync_mandates' => [], 'revoke_mandates' => []]);
 });
 
 test('native admin rendering discovers symlinked module settings while preserving theme priority', function (): void {
@@ -209,7 +209,7 @@ test('native Twig loader misses symlinked settings while still resolving the mod
 });
 
 test('template fallback leaves an already resolved native or theme template loader intact', function (): void {
-    $loader = new Twig\Loader\ArrayLoader(['mod_molliepayments_settings.html.twig' => 'Native template', 'mod_molliepayments_mandates.html.twig' => 'Native mandates', 'mod_molliepayments_customer.html.twig' => 'Native customer', 'mod_molliepayments_mandate.html.twig' => 'Native detail', 'mod_molliepayments_mandate_status.html.twig' => 'Native status', 'mod_molliepayments_mandate_actions.html.twig' => 'Native actions']);
+    $loader = new Twig\Loader\ArrayLoader(['mod_molliepayments_recovery.html.twig' => 'Native recovery', 'mod_molliepayments_settings.html.twig' => 'Native template', 'mod_molliepayments_mandates.html.twig' => 'Native mandates', 'mod_molliepayments_customer.html.twig' => 'Native customer', 'mod_molliepayments_mandate.html.twig' => 'Native detail', 'mod_molliepayments_mandate_status.html.twig' => 'Native status', 'mod_molliepayments_mandate_actions.html.twig' => 'Native actions']);
     $twig = new Twig\Environment($loader);
     $factory = Mockery::mock(FOSSBilling\Core\Twig\TwigFactory::class);
     $factory->shouldReceive('createAdminEnvironment')->once()->andReturn($twig);

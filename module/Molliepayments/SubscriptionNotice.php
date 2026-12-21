@@ -73,12 +73,17 @@ final class SubscriptionNotice
             $api = $this->clientFactory === null ? MollieClientFactory::create($key) : ($this->clientFactory)($key);
             $remote = $api->send(new GetSubscriptionRequest($request['customer'], $sid));
             if ($remote->resource !== 'subscription' || $remote->id !== $sid || $remote->customerId !== $request['customer']
-                || $remote->mode !== $environment || !$remote->isActive() || $remote->mandateId !== $request['mandate']
+                || $remote->mode !== $environment || $remote->mandateId !== $request['mandate']
                 || (isset($request['method']) && $remote->method !== null && $remote->method !== $request['method'])
                 || ($remote->_links->profile->href ?? null) !== 'https://api.mollie.com/v2/profiles/' . $request['profile']
                 || ($remote->metadata->subscription_attempt ?? null) !== $attempt['id']
                 || $remote->interval !== $request['interval']) {
                 throw new \UnexpectedValueException();
+            }
+            if (!$remote->isActive()) {
+                (new AttemptRepository($db))->requestSubscriptionStatusReview($attempt['id']);
+
+                return;
             }
             $this->compare($invoice, $order, $client, $sid, Amount::minor($remote->amount->value), $remote->amount->currency, $remote->nextPaymentDate);
         } catch (\Throwable) {
@@ -280,12 +285,37 @@ final class SubscriptionNotice
         }
     }
 
-    private function queueForInvoiceStaff(string $fingerprint, array $message): void
+    public function recovery(array $record, string $incident): void
+    {
+        $type = $record['record_type'];
+        $id = $record['id'];
+        $record['problem_title'] = match ($record['problem']) {
+            'creation' => 'Payment creation unresolved',
+            'settlement' => 'Verified payment awaiting settlement',
+            'renewal_settlement' => 'Verified renewal payment awaiting reconciliation',
+            'mandate' => 'Mandate verification incomplete',
+            'provisioning' => 'Subscription provisioning incomplete',
+            'subscription_status' => 'Mollie subscription status changed',
+            'cancellation' => 'Subscription cancellation unconfirmed',
+            'cleanup' => 'Customer deletion incomplete',
+            'customer_mapping' => 'Customer mapping requires review',
+        };
+        $this->queueForInvoiceStaff(hash('sha256', "recovery:$incident"), [
+            'code' => 'mod_molliepayments_recovery',
+            'recovery_url' => $this->di['url']->adminLink("molliepayments/recovery/$type/$id", [
+                'problem' => $record['problem'], 'transaction' => $record['transaction_id'],
+            ]),
+            'recovery' => $record,
+        ], recovery: true);
+    }
+
+    private function queueForInvoiceStaff(string $fingerprint, array $message, bool $recovery = false): void
     {
         $staff = $this->di['mod_service']('Staff');
         $eligible = false;
         foreach ($this->di['em']->getRepository(Admin::class)->findBy(['status' => Admin::STATUS_ACTIVE]) as $admin) {
-            if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')) {
+            if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')
+                || ($recovery && !$staff->hasPermission($admin, 'molliepayments', 'view_recovery'))) {
                 continue;
             }
             $eligible = true;

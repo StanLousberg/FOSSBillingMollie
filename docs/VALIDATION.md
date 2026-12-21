@@ -613,3 +613,62 @@ Final recorded results on Core `e2a9dbc91` were 886 adapter unit tests (9,174 as
 On the disposable DDEV host, a separate local Core template correction restored the signed-in payment page. Five genuine Mollie Test first payments settled through the public callback and registered native subscriptions after native order activation. The accelerated subscriptions had empty payment histories at the final check. Targeted authenticated reconciliation confirmed one provider cancellation and produced one termination email in the native queue across repeats. The issued renewal remained marked and native Apply Credit refused it.
 
 The project owner explicitly deferred the outstanding acceptance and recovery work at PR closeout. Deferred cases include live exact, overpaid and short renewal receipts with and without existing credit, autonomous cron reconciliation, manual payment and the next manual renewal after termination, shared-mandate revocation, a live failure email, termination email delivery, and individual fault injections for queue writes, interrupted cron, batch continuation and local termination persistence. Their earlier controlled or source-inspection evidence does not establish a live pass. Issued-invoice credit fallback and historical receipt allocation remain known limitations. See [the upstream issues](PR24_UPSTREAM_ISSUE_DRAFTS.md) and [operational guidance](SUBSCRIPTIONS_CREATION.md#failed-payments-and-retries).
+
+## MolliePayments recovery
+
+Open **Extensions → MolliePayments recovery** with `molliepayments.view_recovery` and `invoice.view`. The list and detail pages read saved references and timestamps. Native transaction processing still requires `invoice.manage_transactions`. CLI reconciliation requires shell access to the authorized host and its normal application configuration. The recovery pages have no mutating browser actions. Native transaction and subscription screens retain their normal permission and CSRF checks.
+
+| Recovery entry | Operator action |
+| --- | --- |
+| Payment creation unresolved | Check the original attempt metadata in the matching Mollie profile and environment. If Mollie has a payment, run `php module/Molliepayments/bin/reconcile.php /path/to/FOSSBilling/src ATTEMPT_ID PAYMENT_ID`. Keep the invoice reservation when evidence is inconclusive. |
+| Verified initial payment awaiting settlement | Correct the native invoice or account conflict, then run the same reconciliation command with the saved payment ID. Inspect the returned native transaction and invoice. |
+| Verified renewal awaiting reconciliation | Open the native transaction from recovery. Verify its existing receipt, account credit and invoice allocation, then use Core's **Process** action after resolving the error. Keep any existing credit and transaction history. |
+| Mandate verification incomplete | Review the original paid payment and its mandate in customer and mandate administration. Review expired or mismatched authorization with the customer before collecting future invoices. |
+| Subscription provisioning incomplete | For a frozen unresolved request, run `php module/Molliepayments/bin/reconcile-subscription.php /path/to/FOSSBilling/src ATTEMPT_ID`. The operation reads the original provider schedule and completes native registration when verified. A definitively rejected request requires review of provider settings and saved authorization. |
+| Subscription cancellation unconfirmed | Compare Mollie and the matching FOSSBilling subscription. Retry through native cancellation or use the saved-subscription CLI if native registration is missing. Confirm provider termination and its native status. |
+| Customer deletion incomplete | Confirm native client removal and the correct provider profile. Run `php module/Molliepayments/bin/retry-customer-deletion.php /path/to/FOSSBilling/src MAPPING_ID` for one saved mapping. The CLI authenticates the profile and customer before sending a deletion request or confirming absence. |
+| Customer mapping requires review | For a missing Customer ID, use `recover-customer.php` with the original client, gateway, mapping and provider customer IDs. It verifies the original metadata and environment. |
+
+Transport failures, HTTP 408, 429 and server failures on authenticated payment reads keep the native transaction retryable. Credential rejection or context conflicts and definitive provider rejection require review. A receipt can exist at Mollie while native allocation or settlement is blocked. Reconciliation fetches the original payment again and goes through the native transaction claim and financial processing. An unresolved payment creation preserves its original request, key and invoice reservation. Checkout can replay that identical request within the existing 45-minute window and with unchanged credentials. A frozen subscription request with an uncertain result is recovered by authenticated reads.
+
+Module cron selects up to five records per recovery operation, with at most one record per customer per operation. The first retry is due after five minutes. Repeated retries double the interval to a maximum of 24 hours, with longer provider-directed waits where the operation receives a Retry-After value. Authenticated callback payment reads respect explicit Retry-After values through the host application cache when available. Mandate recovery uses the seven-day attempt age limit. Subscription and customer cleanup recovery escalate after seven days from the start of recovery, when the record is next eligible for processing. Named locks and persisted leases keep workers from processing the same operation simultaneously. Healthy registered subscriptions are excluded from provisioning recovery. Externally changed status is checked during native subscription status and cancellation operations, during failed renewal callbacks, and when affected subscriptions are flagged for follow-up after an invalid mandate or an inactive schedule observed by the native invoice notice.
+
+A paid initial callback commits native settlement and the pending mandate status before returning. On hosts with the native job queue, cron verifies the mandate and native activation jobs can provision the subscription. The SDK performs one transport attempt per request. Symfony HttpClient limits each provider request to three seconds, with a one-second inactivity timeout, and applies a shared ten-second provider budget to callback requests. Database lock waits, email queueing and other host work are outside that HTTP budget. Chargeback pagination still verifies every page before marking review complete.
+
+### Reproduce the callback measurement
+
+The `CallbackPerformanceTest.php` fixture adds 50 ms to the authenticated payment GET, uses mocked responses for every provider call, then measures just the first-payment callback with local SQLite accounting. From the adapter root, export the baseline class into a temporary file inside the DDEV mount.
+
+```bash
+git show e2e8d52:module/Molliepayments/PaymentService.php > .callback-baseline.php
+```
+
+From the FOSSBilling root, run the fixture against the baseline and the current implementation.
+
+```bash
+ddev exec env MOLLIEPAYMENTS_CALLBACK_BASELINE=/var/www/html/.local/MolliePayments/.callback-baseline.php \
+  ./src/vendor/bin/pest --test-directory=../tests --configuration=phpunit.xml.dist \
+  src/modules/Molliepayments/tests/Unit/CallbackPerformanceTest.php --filter='settled first-payment callback'
+
+ddev exec env MOLLIEPAYMENTS_CALLBACK_TIMING=1 \
+  ./src/vendor/bin/pest --test-directory=../tests --configuration=phpunit.xml.dist \
+  src/modules/Molliepayments/tests/Unit/CallbackPerformanceTest.php --filter='settled first-payment callback'
+```
+
+The measured fixture took 68.8 ms and five provider calls on the baseline, and 59.0–61.4 ms and one call after deferring mandate verification. These local measurements exclude real network and host operation latency. Mollie allows 15 seconds for the webhook response. Verify real Test-mode callback latency and request volume before deployment. See [Mollie webhook delivery and retry behavior](https://docs.mollie.com/reference/webhooks).
+
+### External monitoring and acceptance
+
+Monitor successful cron runs and worker runs from outside the application. Check public webhook HTTP errors and latency, age of native received/processing transactions, failed or delayed native jobs, and the oldest unsent email. Recovery email uses the same database and workers as billing. External monitoring must detect outages where the host cannot queue or deliver its own notice.
+
+- Upgrade a disposable installation and confirm existing attempt and customer records are intact. Check that the recovery email template appears and that an edited template survives a second migration.
+- Open the list and details as authorized staff, then verify access is denied after removing either required permission.
+- Simulate provider timeouts, an ambiguous creation and a verified payment with a blocked invoice. Confirm the original IDs are visible and resolving the native conflict allows reconciliation without a new charge.
+- Run cron repeatedly with due and future records. Confirm healthy subscriptions and blocked records make no recovery calls, and eligible records for other customers continue after a failure.
+- Interrupt a worker after it schedules a retry. Confirm another run picks the record up when due and sends one eventual staff notice after restoring the email queue.
+
+### Recovery incidents in 0.3.3
+
+Each unresolved problem has its own recovery entry, including each blocked native renewal receipt. Staff notices use an incident fingerprint that persists across email retries and closes when recovery observes resolution. A later escalation can queue a new notice for the same problem type. The upgrade extends the existing discrepancy deduplication table with nullable incident fields. It refreshes the previous unedited recovery template and preserves administrator edits and enabled state.
+
+An explicitly authorized, settled Test enrollment is visible before a subscription request exists. Pending native activation or mandate verification can resume through their normal paths. Missing records, an elapsed collection date, disabled enrollment, or mismatched authorization or credentials require staff review. After correcting a blocked prerequisite, run the same saved-subscription CLI command with the original attempt ID. For an enrollment without a frozen request, the command reruns the original provisioning checks before creating a subscription. For a frozen unresolved request, it reconciles the original provider outcome.

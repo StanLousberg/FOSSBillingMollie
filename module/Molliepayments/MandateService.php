@@ -160,9 +160,12 @@ final class MandateService
             $changes = $this->onOutage($attempt);
             $category = 'provider_unavailable';
         } catch (ApiException $error) {
-            $transient = $error->getStatusCode() >= 500 || in_array($error->getStatusCode(), [408, 429], true);
+            $transient = Support\CallbackFailure::transient(Support\CallbackFailure::providerReason($error));
             $changes = $transient ? $this->onOutage($attempt) : ['onboarding_status' => 'manual_review', 'mandate_verified_at' => null];
             $category = $transient ? 'provider_unavailable' : 'provider_rejected';
+            if ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
+                $changes['mandate_retry_at'] = max($attempt['mandate_retry_at'], Support\Timestamps::retryAt(1, $error->retryAfterSeconds ?? 0));
+            }
         } catch (\Psr\Http\Client\ClientExceptionInterface) {
             $changes = $this->onOutage($attempt);
             $category = 'provider_unavailable';
@@ -172,7 +175,13 @@ final class MandateService
         } finally {
             $saved = $attempts->connection->update(AttemptRepository::TABLE, $changes + ['updated_at' => Support\Timestamps::now()], ['id' => $attemptId, 'lease' => $lease]);
             $owned = $saved === 1 || $attempts->find($attemptId)['lease'] === $lease;
-            $attempts->release($attemptId, $lease);
+            try {
+                if ($owned && $changes['onboarding_status'] === 'ready') {
+                    RecoveryService::resolve($attempts->connection, 'payment', $attemptId, 'mandate');
+                }
+            } finally {
+                $attempts->release($attemptId, $lease);
+            }
             if ($changes['onboarding_status'] !== 'ready' || $category === 'provider_unavailable') {
                 $this->di['logger']->warning('MolliePayments mandate check: {category}; attempt {attempt_id}.', ['category' => $category, 'attempt_id' => $attemptId]);
             }

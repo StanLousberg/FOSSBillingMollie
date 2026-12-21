@@ -28,13 +28,13 @@ test('repeated cron mandate checks never create transactions balance changes or 
     $transactionService->shouldNotReceive('createAndProcess');
     $ctx->services['invoice/transaction'] = $transactionService;
     for ($i = 0; $i < 3; ++$i) {
-        $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => mollieAttempt($ctx)['id']]);
+        $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => mollieAttempt($ctx)['id']]);
         expect($ctx->payments->retryPendingMandates())->toBe(1)
             ->and($ctx->payments->retryPendingMandates())->toBe(0)
             ->and(mollieFinancialSnapshot($ctx))->toBe($before);
     }
     $ctx->mandateStatus = 'valid';
-    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => mollieAttempt($ctx)['id']]);
     expect($ctx->payments->retryPendingMandates())->toBe(1)
         ->and(mollieAttempt($ctx)['onboarding_status'])->toBe('ready')
         ->and(mollieFinancialSnapshot($ctx))->toBe($before)->and($events)->toBe(0)
@@ -70,7 +70,7 @@ test('cron rejects an invalid local or provider settlement identity without chan
     }
     $ctx->em->flush();
     $before = mollieFinancialSnapshot($ctx);
-    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => $row['id']]);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => $row['id']]);
     expect($ctx->payments->retryPendingMandates())->toBe(1)
         ->and(mollieAttempt($ctx)['onboarding_status'])->toBe('manual_review')
         ->and(mollieFinancialSnapshot($ctx))->toBe($before)
@@ -99,11 +99,11 @@ test('temporary provider outages inside the recovery horizon defer safely and th
     $before = mollieFinancialSnapshot($ctx);
     $response = $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class];
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = new Mollie\Api\Fake\MockResponse(['status' => 503, 'title' => 'Unavailable'], 503);
-    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => mollieAttempt($ctx)['id']]);
     expect($ctx->payments->retryPendingMandates())->toBe(1)->and(mollieAttempt($ctx)['onboarding_status'])->toBe('pending_mandate');
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = $response;
     $ctx->mandateStatus = 'valid';
-    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => mollieAttempt($ctx)['id']]);
     expect($ctx->payments->retryPendingMandates())->toBe(1)->and(mollieAttempt($ctx)['onboarding_status'])->toBe('ready')
         ->and(mollieFinancialSnapshot($ctx))->toBe($before);
 });
@@ -134,7 +134,7 @@ test('cron records an explicitly invalid pending mandate without changing the se
     $ctx = molliePendingCronContext();
     $before = mollieFinancialSnapshot($ctx);
     $ctx->mandateStatus = 'invalid';
-    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360)], ['id' => mollieAttempt($ctx)['id']]);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => Timestamps::now(-360), 'mandate_retry_at' => Timestamps::now(-1)], ['id' => mollieAttempt($ctx)['id']]);
     expect($ctx->payments->retryPendingMandates())->toBe(1)
         ->and(mollieAttempt($ctx)['onboarding_status'])->toBe('mandate_invalid')
         ->and(mollieAttempt($ctx)['mandate_verified_at'])->toBeNull()

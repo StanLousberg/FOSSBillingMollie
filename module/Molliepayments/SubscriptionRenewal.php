@@ -137,8 +137,8 @@ final class SubscriptionRenewal
 
         $lock = 'mp:renewal:' . hash('sha256', $sid);
         $lock = substr($lock, 0, 64);
-        if (!NamedLock::acquire($db, $lock)) {
-            throw new \Payment_Exception('Subscription receipt is being processed. Retry later.', [], 409);
+        if (!NamedLock::acquire($db, $lock, 0)) {
+            throw Support\CallbackFailure::retry('Subscription receipt processing is busy. Retry the original callback.');
         }
         try {
             $description = 'Mollie subscription payment ' . $payment->id;

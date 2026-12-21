@@ -59,6 +59,12 @@ final class CustomerRepository
         if ($changed === 0 && $this->connection->fetchOne('SELECT id FROM molliepayments_customer WHERE id = ? AND lease = ?', [$id, $lease]) !== $id) {
             throw new \Payment_Exception('Customer worker lost its lease. Retry later.');
         }
+        if (array_key_exists('error', $changes) && $changes['error'] === null) {
+            \Box\Mod\Molliepayments\RecoveryService::resolve($this->connection, 'customer', $id, 'customer_mapping');
+            if (($changes['status'] ?? null) === 'deleted') {
+                \Box\Mod\Molliepayments\RecoveryService::resolve($this->connection, 'customer', $id, 'cleanup');
+            }
+        }
     }
 
     public function release(string $id, string $lease): void

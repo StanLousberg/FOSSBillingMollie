@@ -103,7 +103,7 @@ test('orphan cannot link without the native processing claim or when provider is
         $ctx->transactionService->claimForProcessing($tx->getId());
         $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::error(503, 'Unavailable', 'Sensitive provider details');
     }
-    expect(fn () => $ctx->payments->processTransaction($tx->getId(), mollieNativeIpn($ctx, $tx), $ctx->gateway->getId()))->toThrow(Payment_Exception::class);
+    expect(fn () => $ctx->payments->processTransaction($tx->getId(), mollieNativeIpn($ctx, $tx), $ctx->gateway->getId()))->toThrow($claim ? Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class : Payment_Exception::class);
     $ctx->em->refresh($tx);
     expect($tx->getInvoice())->toBeNull()->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0);
 })->with([true, false]);
