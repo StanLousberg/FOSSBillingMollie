@@ -515,7 +515,7 @@ test('authenticated subscription callback uses native renewal accounting and rec
         'subscription_request' => json_encode(['customer' => 'cst_disposable', 'profile' => 'pfl_disposable',
             'mandate' => 'mdt_disposable', 'date' => date('Y-m-d', strtotime('-1 month'))], JSON_THROW_ON_ERROR),
     ], ['id' => $attempt['id']]);
-    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok([
+    $providerPayment = [
         'resource' => 'payment', 'id' => 'tr_renewal', 'status' => $case === 'pending' ? 'pending' : 'paid', 'mode' => $case === 'environment' ? 'live' : 'test', 'sequenceType' => 'recurring',
         'subscriptionId' => $case === 'subscription' ? 'sub_other' : 'sub_disposable',
         'profileId' => $case === 'profile' ? 'pfl_other' : 'pfl_disposable',
@@ -526,7 +526,8 @@ test('authenticated subscription callback uses native renewal accounting and rec
             'over', 'over-credit' => '15.00',
             default => '12.34',
         }],
-    ]);
+    ];
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok($providerPayment);
     $tx = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('processing');
     $ctx->em->persist($tx);
     $ctx->em->flush();
@@ -625,9 +626,21 @@ test('authenticated subscription callback uses native renewal accounting and rec
         expect($tx->getStatus())->toBe('received')
             ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(1);
 
-        return;
+        $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = new Mollie\Api\Fake\MockResponse(['title' => 'Rate limited', 'status' => 429, 'detail' => 'Fixture rate limit'], 429);
+        expect(fn () => $ctx->transactionService->preProcessTransaction($tx))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class);
+        $tx = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $tx->getId());
+        $ctx->invoice = $ctx->em->find(Invoice::class, $ctx->invoice->getId());
+        $ctx->gateway = $ctx->em->find(PayGateway::class, $ctx->gateway->getId());
+        expect($tx->getStatus())->toBe('received')
+            ->and(mollieBalance($ctx))->toBe(0);
+
+        $providerPayment['status'] = 'paid';
+        $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok($providerPayment);
+        $ctx->transactionService->processReceivedATransactions();
+        $ctx->em->refresh($tx);
+        expect($tx->getStatus())->toBe('processed');
     }
-    if (in_array($case, ['matching', 'early', 'delayed', 'short', 'short-credit', 'over', 'over-credit', 'partial', 'partial-credit', 'completion'], true)) {
+    if (in_array($case, ['matching', 'early', 'delayed', 'short', 'short-credit', 'over', 'over-credit', 'partial', 'partial-credit', 'completion', 'pending'], true)) {
         $duplicate = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($ctx->invoice)->setGateway($ctx->gateway)->setStatus('received')->setIpn($data);
         $ctx->em->persist($duplicate);
         $ctx->em->flush();
@@ -638,7 +651,7 @@ test('authenticated subscription callback uses native renewal accounting and rec
     }
     $ctx->transactionService->preProcessTransaction($tx);
 
-    $allocated = in_array($case, ['matching', 'early', 'delayed', 'existing', 'interrupted', 'completion', 'over', 'over-credit', 'partial', 'partial-credit'], true);
+    $allocated = in_array($case, ['matching', 'early', 'delayed', 'existing', 'interrupted', 'completion', 'over', 'over-credit', 'partial', 'partial-credit', 'pending'], true);
     expect($tx->getOriginalInvoiceId())->toBe($ctx->invoice->getId())
         ->and(mollieBalance($ctx))->toBe(match ($case) {
             'over' => 266, 'over-credit' => 2766, 'partial', 'partial-credit' => 66, 'short' => 1000, 'short-credit' => 3500,

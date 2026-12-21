@@ -11,6 +11,7 @@ use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Transaction;
 use Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent;
+use Box\Mod\Invoice\Exception\RetryableCallbackException;
 use Box\Mod\Invoice\InvoiceOperation;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
@@ -18,6 +19,8 @@ use Box\Mod\Molliepayments\Support\Credentials;
 use Box\Mod\Molliepayments\Support\MollieClientFactory;
 use Box\Mod\Molliepayments\Support\PaymentMode;
 use Box\Mod\Order\Entity\Order;
+use Mollie\Api\Exceptions\NetworkRequestException;
+use Mollie\Api\Exceptions\RequestException;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
@@ -723,7 +726,7 @@ final class PaymentService
                 }
             });
         } catch (\Throwable) {
-            throw new \Box\Mod\Invoice\Exception\RetryableCallbackException('Mollie subscription or mandate status could not be reconciled. Retry this callback.');
+            throw new RetryableCallbackException('Mollie subscription or mandate status could not be reconciled. Retry this callback.');
         }
 
         return $status;
@@ -1222,7 +1225,7 @@ final class PaymentService
                 throw new \Payment_Exception('Invalid Mollie callback transaction.', [], 409);
             }
             $this->di['em']->refresh($tx);
-            $payment = $this->fetchPayment($paymentId, $key);
+            $payment = $this->fetchPayment($paymentId, $key, retryRenewal: true);
             if ($payment->id !== $paymentId || !preg_match('/^sub_[A-Za-z0-9]{1,124}$/D', $payment->subscriptionId ?? '')) {
                 throw new \Payment_Exception('Invalid Mollie subscription payment callback.', [], 409);
             }
@@ -1485,9 +1488,9 @@ final class PaymentService
         });
     }
 
-    private function fetchPayment(string $id, string $key): Payment
+    private function fetchPayment(string $id, string $key, bool $retryRenewal = false): Payment
     {
-        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)));
+        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)), $retryRenewal);
     }
 
     private function client(string $key): MollieApiClient
@@ -1495,14 +1498,18 @@ final class PaymentService
         return $this->clientFactory !== null ? ($this->clientFactory)($key) : MollieClientFactory::create($key);
     }
 
-    private function provider(\Closure $request): Payment
+    private function provider(\Closure $request, bool $retryRenewal = false): Payment
     {
         try {
             MollieClientFactory::bootSdk();
 
             return $request();
-        } catch (\Throwable) {
+        } catch (\Throwable $error) {
             // No previous exception: host logging may serialize its request and credentials.
+            if ($retryRenewal && ($error instanceof NetworkRequestException
+                || ($error instanceof RequestException && (in_array($error->getStatusCode(), [408, 429], true) || $error->getStatusCode() >= 500)))) {
+                throw new RetryableCallbackException('Mollie renewal payment verification is temporarily unavailable. Retry this callback.');
+            }
             throw new \Payment_Exception('Mollie is unavailable. The payment attempt is preserved; please retry later.', [], 503);
         }
     }
