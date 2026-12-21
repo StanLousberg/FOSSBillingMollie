@@ -568,3 +568,11 @@ Authenticated Mollie GETs confirmed active Test schedules, the original Customer
 | Final targeted subscription and renewal rerun | 109 passed, 1,605 assertions |
 
 PHP syntax, PHP-CS-Fixer and Git whitespace checks passed.
+
+## PR #24 verification closeout
+
+Final recorded results on Core `e2a9dbc91` were 886 adapter unit tests (9,174 assertions), 53 MariaDB integration tests (736 assertions) and 52 native receipt and recovery tests (427 assertions, with five additional MySQL variants skipped). Style and whitespace checks passed in that verification. The controlled renewal case demonstrated recovery from HTTP 429 through the native received-transaction batch and verified a single receipt after duplicate delivery.
+
+On the disposable DDEV host, a separate local Core template correction restored the signed-in payment page. Five genuine Mollie Test first payments settled through the public callback and registered native subscriptions after native order activation. The accelerated subscriptions had empty payment histories at the final check. Targeted authenticated reconciliation confirmed one provider cancellation and produced one termination email in the native queue across repeats. The issued renewal remained marked and native Apply Credit refused it.
+
+The project owner explicitly deferred the outstanding acceptance and recovery work at PR closeout. Deferred cases include live exact, overpaid and short renewal receipts with and without existing credit, autonomous cron reconciliation, manual payment and the next manual renewal after termination, shared-mandate revocation, a live failure email, termination email delivery, and individual fault injections for queue writes, interrupted cron, batch continuation and local termination persistence. Their earlier controlled or source-inspection evidence does not establish a live pass. Issued-invoice credit fallback and historical receipt allocation remain known limitations. See [the upstream issues](PR24_UPSTREAM_ISSUE_DRAFTS.md) and [operational guidance](SUBSCRIPTIONS_CREATION.md#failed-payments-and-retries).

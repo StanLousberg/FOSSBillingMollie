@@ -1,0 +1,22 @@
+{% block subject %}{{ 'An automatic renewal payment failed'|trans }}{% endblock %}
+
+{% block content %}
+<p>{{ 'An automatic payment for %service% did not go through.'|trans({'%service%': service_name}) }}</p>
+<ul>
+    <li>{{ 'Invoice'|trans }} #{{ invoice_number }}</li>
+    {% if payment_amount is not null %}
+        <li>{{ 'Attempted payment'|trans }} {{ payment_amount|format_currency(payment_currency) }}</li>
+    {% endif %}
+    <li>{{ 'Outstanding balance'|trans }} {{ outstanding|format_currency(invoice_currency) }}</li>
+    {% if event_date %}<li>{{ 'Payment event date'|trans }} {{ event_date|format_date }}</li>{% endif %}
+    {% if due_date %}<li>{{ 'Invoice due date'|trans }} {{ due_date|format_date }}</li>{% endif %}
+</ul>
+<p>{{ failure_reason ? failure_reason|trans : 'Check your payment method or contact support if you need help.'|trans }}</p>
+{% if outstanding > 0 %}
+    <p>{{ 'Depending on the payment method and failure reason, Mollie may retry once a day, up to five additional times. We cannot confirm a retry date.'|trans }}</p>
+    <p>{{ 'To avoid paying twice, check this invoice and contact support before paying manually while an automatic payment may still be retried or clearing. Contact support before the invoice due date if you need another way to pay.'|trans }}</p>
+{% else %}
+    <p>{{ 'No payment is due on this invoice. If you see another charge, contact support.'|trans }}</p>
+{% endif %}
+<p><a href="{{ ('invoice/' ~ invoice_hash)|url(area: 'client') }}">{{ 'View the renewal invoice'|trans }}</a></p>
+{% endblock %}

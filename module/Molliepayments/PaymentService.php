@@ -11,6 +11,7 @@ use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Transaction;
 use Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent;
+use Box\Mod\Invoice\Exception\RetryableCallbackException;
 use Box\Mod\Invoice\InvoiceOperation;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
@@ -18,6 +19,8 @@ use Box\Mod\Molliepayments\Support\Credentials;
 use Box\Mod\Molliepayments\Support\MollieClientFactory;
 use Box\Mod\Molliepayments\Support\PaymentMode;
 use Box\Mod\Order\Entity\Order;
+use Mollie\Api\Exceptions\NetworkRequestException;
+use Mollie\Api\Exceptions\RequestException;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
@@ -463,11 +466,11 @@ final class PaymentService
         $this->invoiceService()->checkInvoiceAuth($invoice, InvoiceOperation::PAYMENT);
         [$gateway] = $this->gateway($gatewayId);
         $mode = $this->paymentMode($gateway);
+        if (!$subscription && $mode === PaymentMode::RecurringOnly) {
+            throw new \Payment_Exception('This Mollie gateway only accepts automatic collection for one eligible recurring service. Choose another payment method to pay this invoice once.', [], 409);
+        }
         if (!$subscription || $mode === PaymentMode::OneTimeOnly) {
             return $this->checkout($invoiceId, $gatewayId);
-        }
-        if (\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout() && !$gateway->isTestMode() && $gateway->isAllowRecurrent()) {
-            throw new \Payment_Exception('Mollie automatic subscriptions are Test-mode only. Choose a one-time payment or another gateway.', [], 409);
         }
         $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
         $active = $this->attempts->active($invoiceId);
@@ -491,6 +494,10 @@ final class PaymentService
             }
 
             return $this->trustedHostUrl($this->di['url']->link('molliepayments/onboarding/' . $invoiceId));
+        }
+
+        if ($mode === PaymentMode::RecurringOnly) {
+            throw new \Payment_Exception('Sign in to authorize automatic collection for this recurring service, or choose another payment method.', [], 409);
         }
 
         return $this->checkout($invoiceId, $gatewayId);
@@ -644,7 +651,7 @@ final class PaymentService
         return (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment, $lease);
     }
 
-    public function subscriptionStatus(int $gatewayId, string $sid, bool $cancel = false): string
+    public function subscriptionStatus(int $gatewayId, string $sid, bool $cancel = false, bool $notifyTermination = false, ?Payment $failure = null): string
     {
         try {
             [$gateway, $environment, $key] = $this->gateway($gatewayId);
@@ -667,10 +674,10 @@ final class PaymentService
                 throw new \UnexpectedValueException();
             }
             try {
-                $status = (new SubscriptionCreation($this->di, $this->attempts))->status($attempt, $this->client($key), $cancel);
+                $subscriptions = new SubscriptionCreation($this->di, $this->attempts);
+                $status = $subscriptions->status($attempt, $this->client($key), $cancel);
                 if ($status === 'canceled') {
-                    $service->confirmCancellationFromGateway($native->getId(), $sid, $gatewayId);
-                    $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Support\Timestamps::now()]);
+                    $subscriptions->confirmTermination($attempt, $native, $notifyTermination, $failure);
                 } elseif ($native->getStatus() !== $status) {
                     $service->updateStatusForGatewayLink($native->getId(), $sid, $gatewayId, $status);
                 }
@@ -682,6 +689,47 @@ final class PaymentService
         } catch (\Throwable) {
             throw new \Payment_Exception('Mollie subscription status could not be verified.', [], 409);
         }
+    }
+
+    public function reconcileSubscriptionFailure(array $attempt, Payment $failure): string
+    {
+        $gatewayId = (int) $attempt['gateway_id'];
+        $sid = $attempt['subscription_id'];
+        try {
+            $status = $this->subscriptionStatus($gatewayId, $sid, notifyTermination: true, failure: $failure);
+            (new CustomerService($this->di, $this->clientFactory))->withOnboardingCustomer($attempt['id'], function (array $mapping, MollieApiClient $client, string $lease) use ($attempt, $gatewayId, $sid): void {
+                $snapshot = (new MandateSnapshotService($this->di, $this->clientFactory))
+                    ->snapshot($mapping, $client, $lease, $attempt['mandate_id'], null);
+                if (!in_array($snapshot['status'], ['invalid', 'missing'], true)) {
+                    return;
+                }
+                $siblings = $this->attempts->connection->fetchAllAssociative(
+                    'SELECT subscription_id, subscription_request FROM molliepayments_attempt
+                     WHERE gateway_id = ? AND environment = ? AND client_id = ? AND mandate_id = ?
+                     AND subscription_id <> ? AND subscription_terminated_at IS NULL',
+                    [$gatewayId, 'test', $attempt['client_id'], $attempt['mandate_id'], $sid],
+                );
+                $incomplete = false;
+                foreach ($siblings as $sibling) {
+                    $request = json_decode($sibling['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
+                    if (($request['customer'] ?? null) === $mapping['customer_id'] && ($request['profile'] ?? null) === $mapping['profile_id']
+                        && ($request['mandate'] ?? null) === $attempt['mandate_id']) {
+                        try {
+                            $this->subscriptionStatus($gatewayId, $sibling['subscription_id'], notifyTermination: true);
+                        } catch (\Payment_Exception) {
+                            $incomplete = true;
+                        }
+                    }
+                }
+                if ($incomplete) {
+                    throw new \UnexpectedValueException();
+                }
+            });
+        } catch (\Throwable) {
+            throw new RetryableCallbackException('Mollie subscription or mandate status could not be reconciled. Retry this callback.');
+        }
+
+        return $status;
     }
 
     public function provisionActivatedOrder(int $orderId): void
@@ -1177,11 +1225,11 @@ final class PaymentService
                 throw new \Payment_Exception('Invalid Mollie callback transaction.', [], 409);
             }
             $this->di['em']->refresh($tx);
-            $payment = $this->fetchPayment($paymentId, $key);
+            $payment = $this->fetchPayment($paymentId, $key, retryRenewal: true);
             if ($payment->id !== $paymentId || !preg_match('/^sub_[A-Za-z0-9]{1,124}$/D', $payment->subscriptionId ?? '')) {
                 throw new \Payment_Exception('Invalid Mollie subscription payment callback.', [], 409);
             }
-            (new SubscriptionRenewal($this->di))->process($tx, $gateway, $payment, $environment, $key);
+            (new SubscriptionRenewal($this->di))->process($tx, $gateway, $payment, $environment, $key, $this);
 
             return;
         }
@@ -1440,9 +1488,9 @@ final class PaymentService
         });
     }
 
-    private function fetchPayment(string $id, string $key): Payment
+    private function fetchPayment(string $id, string $key, bool $retryRenewal = false): Payment
     {
-        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)));
+        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)), $retryRenewal);
     }
 
     private function client(string $key): MollieApiClient
@@ -1450,14 +1498,18 @@ final class PaymentService
         return $this->clientFactory !== null ? ($this->clientFactory)($key) : MollieClientFactory::create($key);
     }
 
-    private function provider(\Closure $request): Payment
+    private function provider(\Closure $request, bool $retryRenewal = false): Payment
     {
         try {
             MollieClientFactory::bootSdk();
 
             return $request();
-        } catch (\Throwable) {
+        } catch (\Throwable $error) {
             // No previous exception: host logging may serialize its request and credentials.
+            if ($retryRenewal && ($error instanceof NetworkRequestException
+                || ($error instanceof RequestException && (in_array($error->getStatusCode(), [408, 429], true) || $error->getStatusCode() >= 500)))) {
+                throw new RetryableCallbackException('Mollie renewal payment verification is temporarily unavailable. Retry this callback.');
+            }
             throw new \Payment_Exception('Mollie is unavailable. The payment attempt is preserved; please retry later.', [], 503);
         }
     }

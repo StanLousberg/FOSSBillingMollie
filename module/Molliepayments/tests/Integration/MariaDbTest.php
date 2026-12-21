@@ -1003,3 +1003,67 @@ test('MariaDB independent native callback claims settle one Mollie renewal recei
     expect(array_filter($receipts, static fn ($receipt) => $receipt->getInvoice() !== null))->toHaveCount(1);
     $check->db->close();
 });
+
+test('MariaDB concurrent Mollie renewal callbacks settle once and keep the overpayment', function (): void {
+    if (!Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout()) {
+        test()->markTestSkipped('Requires the native subscription checkout contract.');
+    }
+    $ctx = mollieOnboarding(mollieMariaContext());
+    mollieFirst($ctx);
+    $ctx->status = 'paid';
+    mollieWebhook($ctx);
+    $sourceId = $ctx->invoice->getId();
+    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable('today'));
+    $ctx->services['invoice/subscription']->create($ctx->client, $ctx->gateway, [
+        'sid' => 'sub_disposable', 'status' => 'active', 'period' => '1M', 'amount' => '12.34', 'currency' => 'EUR',
+        'rel_type' => 'invoice', 'rel_id' => $sourceId,
+    ]);
+    $attempt = mollieAttempt($ctx);
+    $ctx->db->update('molliepayments_attempt', [
+        'subscription_id' => 'sub_disposable', 'subscription_order_id' => $ctx->order->getId(),
+        'subscription_request' => '{"customer":"cst_disposable","profile":"pfl_disposable","mandate":"mdt_disposable"}',
+    ], ['id' => $attempt['id']]);
+    $renewal = (new Invoice())->setClientId($ctx->client->getId())->setCurrency('EUR')->setIssued(true)
+        ->setStatus('unpaid')->setNr(43)->setHash(bin2hex(random_bytes(20)))->setTaxrate(0);
+    $renewal->setSubscriptionPaymentDraft();
+    $item = (new Box\Mod\Invoice\Entity\InvoiceItem())->setInvoice($renewal)->setType('order')->setTask('renew')
+        ->setTitle('Disposable renewal')->setQuantity(1)->setPrice('12.34')->setPeriod('1M')
+        ->setOrderId($ctx->order->getId())->setRelId((string) $ctx->order->getId());
+    $ctx->em->persist($renewal);
+    $ctx->em->persist($item);
+    $ctx->em->flush();
+    $renewalId = $renewal->getId();
+    $ctx->order->setUnpaidInvoiceId($renewalId);
+    $callbacks = [];
+    foreach (range(1, 2) as $delivery) {
+        $tx = (new Box\Mod\Invoice\Entity\Transaction())->setInvoice($renewal)->setGateway($ctx->gateway)
+            ->setOriginalInvoiceId($sourceId)->setSId('sub_disposable')->setTxnId('tr_renewalParallel')
+            ->setStatus('received')->setIpn(['post' => ['id' => 'tr_renewalParallel']]);
+        $ctx->em->persist($tx);
+        $callbacks[] = $tx;
+    }
+    $ctx->em->flush();
+    $ids = array_map(static fn ($tx): int => $tx->getId(), $callbacks);
+    $ctx->db->close();
+    $webhook = static function (int $id) use ($sourceId): void {
+        $child = mollieOnboarding(mollieMariaContext(false, $sourceId));
+        $items = Mockery::mock(Box\Mod\Invoice\ServiceInvoiceItem::class)->makePartial();
+        $items->setDi($child->di);
+        $items->shouldReceive('executeTask')->andReturn(true);
+        $child->services['invoice/invoiceitem'] = $items;
+        $child->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = MockResponse::ok([
+            'resource' => 'payment', 'id' => 'tr_renewalParallel', 'status' => 'paid', 'mode' => 'test',
+            'sequenceType' => 'recurring', 'subscriptionId' => 'sub_disposable', 'profileId' => 'pfl_disposable',
+            'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable', 'createdAt' => date(DATE_ATOM),
+            'paidAt' => date(DATE_ATOM), 'amount' => ['currency' => 'EUR', 'value' => '15.00'],
+        ]);
+        $tx = $child->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
+        $child->transactionService->preProcessTransaction($tx);
+        $child->db->close();
+    };
+    mollieMariaWorkers(array_map(static fn (int $id): Closure => static fn () => $webhook($id), $ids));
+    $check = mollieMariaContext(false, $sourceId);
+    expect($check->em->find(Invoice::class, $renewalId)->getStatus())->toBe('paid')
+        ->and(mollieBalance($check))->toBe(266)
+        ->and((int) $check->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(2);
+});

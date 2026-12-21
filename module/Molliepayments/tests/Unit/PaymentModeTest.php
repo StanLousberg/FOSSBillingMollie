@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Box\Mod\Molliepayments\Support\PaymentMode;
 
 require_once dirname(__DIR__) . '/ClientContext.php';
+require_once dirname(__DIR__) . '/MultiOrderContext.php';
 
 // Each entry is a public/native initiation path; all must enforce saved merchant policy.
 test('saved payment mode controls every checkout initiation path', function (string $mode, string $path): void {
@@ -100,3 +101,27 @@ test('disallowed payment modes explain the required alternative without starting
     expect($run)->toThrow(Payment_Exception::class, $message)
         ->and($ctx->requests)->toBeEmpty()->and($ctx->customerRequests)->toBeEmpty();
 })->with([['recurring_only', 'One-time-only and unsupported invoices need another payment gateway'], ['one_time_only', 'Choose Pay once']]);
+
+test('two different products can pay once without recurring authorization when the gateway allows it', function (string $mode, bool $coreOffersSubscription, string $products): void {
+    $ctx = mollieOnboarding(molliePaymentContext());
+    $ctx->order->setProductId(1);
+    mollieExtraOrder($ctx, $products === 'recurring' ? '1M' : null)->setProductId(2);
+    if ($products === 'one-time') {
+        $ctx->order->setPeriod(null);
+        $ctx->item->setPeriod(null);
+    }
+    $ctx->em->flush();
+    mollieSetPaymentMode($ctx, $mode);
+
+    $adapter = $ctx->gatewayService->getPaymentAdapter($ctx->gateway, $ctx->invoice);
+    $checkout = fn () => $adapter->getHtml(new stdClass(), $ctx->invoice->getId(), $coreOffersSubscription);
+    if ($mode === 'recurring_only') {
+        expect($checkout)->toThrow(Payment_Exception::class, 'Choose another')
+            ->and($ctx->requests)->toBeEmpty();
+
+        return;
+    }
+    expect($checkout())->toContain('https://www.mollie.com/checkout/')
+        ->and($ctx->payload['sequenceType'])->toBe('oneoff')
+        ->and($ctx->customerRequests)->toBeEmpty();
+})->with(['both', 'one_time_only', 'recurring_only'])->with([true, false])->with(['mixed', 'one-time', 'recurring']);

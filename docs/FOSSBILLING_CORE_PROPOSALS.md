@@ -22,6 +22,8 @@ Separate callback processing status from financial outcome. Represent canceled, 
 
 Until core supports this, MolliePayments uses existing `processed` with amount `0.00`, type `unknown`, provider status and an explanatory note. This records handled callbacks without creating revenue or customer credit; third-party reports must not equate processed-row counts with successful payments.
 
+Subscription failures also use native transaction associations for the original subscription invoice and the verified renewal invoice. A native historical renewal resolver could use a provider-supplied cycle or invoice identifier when available. Mollie's documented payment fields do not provide that identifier. The adapter retains ambiguous paid receipts through the native reconciliation path. See [subscription failure and retry handling](SUBSCRIPTIONS_CREATION.md#failed-payments-and-retries).
+
 ## Provider Customer mappings
 
 Issue #7 adds only Mollie-specific Customer identifiers, creation identity and recovery state. These are provider integration responsibilities and do not require core accounting or client lifecycle changes. No generic customer synchronization, consent system or recurring scheduler is implemented. PR #18 consumes the internal Customer service explicitly for consent-based first-payment onboarding and authenticated provider mandate verification. Automatic recurring collection remains disabled.
@@ -94,3 +96,22 @@ Stripe implements immediate and period-end cancellation and uses authenticated p
 Core should expose an optional gateway validator for manual status changes. Invoke it with the current stored subscription identity and status and the requested status before mutating the entity, flushing changes or calling the provider. A validation failure should return an actionable error through the native admin API and leave the full update unapplied. Keep authenticated gateway synchronization and confirmation on their existing paths. A request to cancel should still use the existing gateway cancellation workflow.
 
 MolliePayments would reject every change from `canceled` to another status with a message that a new subscription requires fresh enrollment. It would also reject manual suspension and activation because those edits cannot change the Mollie schedule. Validation would require no Mollie API request. Canceling a single subscription should retain its native record, Customer mandate, consent evidence and receipts.
+
+
+## Gateway receipt allocation after reconciliation
+
+Provide a permission-checked native operation to allocate an existing verified gateway receipt to an exact invoice without posting the receipt again. Validate adapter-specific provider identity, invoice ownership, currency, outstanding balance and competing payments under native locks. Preserve the receipt fingerprint and audit history. Define how a confirmed gateway termination can release an issued subscription renewal for native credit allocation after staff verifies that no payment is still in flight. Current **Apply Credit** rejects subscription-marked invoices, and `reconcileGatewayReceipt()` only authenticates supported Stripe and PayPalEmail receipt shapes. Manual one-time gateway checkout remains a separate native path.
+
+On Core `e2a9dbc91`, cancellation confirmation updates the subscription and its confirmation marker. The invoice retirement path only acts on unissued drafts. Add an idempotent native release operation for an issued renewal that checks the confirmed gateway link, current order-to-invoice link, ownership, outstanding balance and native payment claims under Core's renewal and settlement locks. Require the gateway or authorized staff to resolve pending provider payments and ambiguous receipts before release. Preserve the invoice, ledger, and order term. Release should make ordinary payment paths available without applying credit or renewing the order as a side effect. A delayed verified receipt must still be recorded through native deduplication and remain unallocated when the canceled subscription cannot authorize its association.
+
+## Client invoice credit API dispatch
+
+On Core `e2a9dbc91`, the signed-in invoice template calls `client.balance_get_total`. The dispatcher interprets the first segment as a module name and attempts to load a Balance module. The credit method actually lives in `Client\Api\Client`, so the native template needs the dispatch name `client.client_balance_get_total`. Enabling an extension cannot resolve this call on the current checkout because it ships no Balance module.
+
+See [the three upstream issue drafts](PR24_UPSTREAM_ISSUE_DRAFTS.md) for reproductions and regression criteria. These Core changes are outside the adapter. The template correction was applied separately to the disposable test host. It restored signed-in invoice rendering and checkout. It is not part of the adapter diff.
+
+## Operational handling of an ambiguous Mollie retry chain
+
+A previously verified exact payment association can be reused. For a new payment ID, unresolved failures are scoped to the same gateway, provider subscription and source invoice. An unbound failure remains ambiguous without a completed, allocated Mollie receipt that demonstrably follows it. A known term paid independently can still have outstanding provider retries. Mollie does not supply a documented term or retry-parent identifier per receipt. New receipts can therefore remain unallocated even when the subscription continues collecting.
+
+Staff can compare provider and native audit records, confirm provider termination, and check payments still in flight before arranging manual payment through an eligible gateway. Cancellation preserves the original order reservation, so it does not permit automatic re-enrollment on that order. A staff warning could expose unallocated receipts without changing subscription state. Any policy to cancel continued collection requires an explicit operational decision and does not resolve existing receipts or release the issued draft.
