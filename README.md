@@ -26,7 +26,9 @@ Deleting a client through FOSSBilling administration also removes the Mollie Cus
 
 ## Development setup
 
-Requirements: PHP 8.3+, Composer 2, FOSSBilling development baseline `7bc90195a535a03d33b4d0db91f41ba6989dee8a`, and a Mollie Test key for real checkout validation. Published FOSSBilling 0.8.9 is unsupported. CI also tests current upstream `main` with SQLite and MariaDB.
+Development requires PHP 8.3+, Composer 2 and a Mollie Test key for real checkout validation. Issue #14 verified FOSSBilling preview `e2a9dbc91d9ab0f322a47b869a58fccada0ff0c3` on PHP 8.3.30 with SQLite and MariaDB 11.8. CI also targets preview `7bc90195a535a03d33b4d0db91f41ba6989dee8a` and upstream `main`.
+
+MolliePayments relies on native encrypted gateway secrets, Doctrine module schema sync, invoice and balance locks, transaction claims, deferred payment events, and file-backed email template registration. The Test subscription preview also needs native renewal invoice, receipt and cancellation contracts. Published FOSSBilling 0.8.9 lacks required Doctrine invoice, transaction and schema contracts. See the [installation and compatibility notes](docs/INSTALLATION.md).
 
 1. Follow [INSTALLATION.md](docs/INSTALLATION.md) to prepare the separate host, install SDK dependencies and link the gateway/module. Reuse existing workspaces and DDEV configuration.
 2. Configure credentials in the native payment gateway settings and run **Extensions → MolliePayments → Settings → Test connection**.

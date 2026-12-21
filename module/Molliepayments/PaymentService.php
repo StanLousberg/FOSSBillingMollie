@@ -11,7 +11,6 @@ use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Transaction;
 use Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent;
-use Box\Mod\Invoice\Exception\RetryableCallbackException;
 use Box\Mod\Invoice\InvoiceOperation;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
@@ -23,6 +22,7 @@ use Mollie\Api\Exceptions\NetworkRequestException;
 use Mollie\Api\Exceptions\RequestException;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
+use Mollie\Api\Http\Requests\GetPaginatedPaymentChargebacksRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
 use Mollie\Api\MollieApiClient;
 use Mollie\Api\Resources\Payment;
@@ -737,7 +737,7 @@ final class PaymentService
                 }
             });
         } catch (\Throwable) {
-            throw new RetryableCallbackException('Mollie subscription or mandate status could not be reconciled. Retry this callback.');
+            throw Support\CallbackFailure::retry('Mollie subscription or mandate status could not be reconciled. Retry this callback.');
         }
 
         return $status;
@@ -1334,7 +1334,13 @@ final class PaymentService
     {
         try {
             $chargebacks = [];
-            foreach ($this->client($key)->paymentChargebacks->iteratorFor($payment) as $chargeback) {
+            $client = $this->client($key);
+            $pages = Support\ProviderPages::items(
+                static fn (?string $from) => $client->send(new GetPaginatedPaymentChargebacksRequest($payment->id, from: $from)),
+                '/v2/payments/' . $payment->id . '/chargebacks',
+                'chb_',
+            );
+            foreach ($pages as $chargeback) {
                 $amount = Amount::minor($chargeback->amount->value);
                 if ($chargeback->resource !== 'chargeback' || $chargeback->paymentId !== $payment->id
                     || !preg_match('/^chb_[A-Za-z0-9]{1,120}$/D', $chargeback->id)
@@ -1352,7 +1358,7 @@ final class PaymentService
                 $notice->chargeback($chargeback, $receipt, (int) $attempt['client_id'], $attempt['subscription_id']);
             }
         } catch (\Throwable) {
-            throw new RetryableCallbackException('Mollie chargebacks could not be verified or queued for staff review. Retry this callback.');
+            throw Support\CallbackFailure::retry('Mollie chargebacks could not be verified or queued for staff review. Retry this callback.');
         }
         if ($attempt['subscription_id'] !== null) {
             $this->reconcileSubscriptionFailure($attempt, null, reviewSiblings: false);
@@ -1568,7 +1574,7 @@ final class PaymentService
             // No previous exception: host logging may serialize its request and credentials.
             if ($retryCallback && ($error instanceof NetworkRequestException
                 || ($error instanceof RequestException && (in_array($error->getStatusCode(), [408, 429], true) || $error->getStatusCode() >= 500)))) {
-                throw new RetryableCallbackException('Mollie callback payment verification is temporarily unavailable. Retry this callback.');
+                throw Support\CallbackFailure::retry('Mollie callback payment verification is temporarily unavailable. Retry this callback.');
             }
             throw new \Payment_Exception('Mollie is unavailable. The payment attempt is preserved; please retry later.', [], 503);
         }

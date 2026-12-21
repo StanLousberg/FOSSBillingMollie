@@ -12,6 +12,8 @@ use FOSSBilling\Core\Exception\InformationException;
 
 final class Service implements InjectionAwareInterface
 {
+    private const CHARGEBACK_TEMPLATE = 'mod_molliepayments_chargeback';
+
     private ?\Pimple\Container $di = null;
 
     public function __construct(
@@ -39,6 +41,11 @@ final class Service implements InjectionAwareInterface
         $configuration->setMetadataCache(new \Symfony\Component\Cache\Adapter\ArrayAdapter());
         $schemaManager = new \Doctrine\ORM\EntityManager($this->di['em']->getConnection(), $configuration);
         \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class, Entity\SubscriptionDiscrepancy::class]);
+
+        $email = $this->di['mod_service']('Email');
+        if ($email->getTemplateRepository()->findOneByActionCode(self::CHARGEBACK_TEMPLATE) === null) {
+            $email->resetTemplateByCode(self::CHARGEBACK_TEMPLATE);
+        }
 
         return true;
     }

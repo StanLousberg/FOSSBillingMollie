@@ -290,7 +290,12 @@ final class SubscriptionCreation
     private function recoverId(MollieApiClient $client, array $request): ?string
     {
         $matches = [];
-        foreach ($client->send(new GetPaginatedSubscriptionsRequest($request['customer'], limit: 50))->getAutoIterator() as $candidate) {
+        $pages = Support\ProviderPages::items(
+            static fn (?string $from) => $client->send(new GetPaginatedSubscriptionsRequest($request['customer'], from: $from, limit: 50)),
+            '/v2/customers/' . $request['customer'] . '/subscriptions',
+            'sub_',
+        );
+        foreach ($pages as $candidate) {
             if (($candidate->metadata->subscription_attempt ?? null) === $request['metadata']['subscription_attempt']) {
                 $this->assertIdentity($candidate, $request, false);
                 $matches[] = $candidate->id;
