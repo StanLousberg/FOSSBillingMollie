@@ -33,6 +33,7 @@ Production readiness still requires the deferred real Test renewal, reconciliati
 - Installed module version `0.3.1` had no native chargeback email template row. Core’s list reads registered templates, and its normal send path can create a template lazily. Activation and the supported CLI upgrade now use Core’s file-backed template registration for the missing chargeback template and preserve existing staff overrides and enabled state.
 - The historical `emitResponse()` fatal names FOSSBilling’s `src/load.php:23` as both declarations. This records a repeated host bootstrap. The log does not identify the original caller, and the adapter does not declare that function.
 - Focused finalization checks passed on the same DDEV host: 19 SQLite tests with 294 assertions, four isolated MariaDB migration tests with 49 assertions, PHP-CS-Fixer across 84 files and Git whitespace checks. The complete suites and Mollie Test checkout campaign were not repeated.
+- CI follow-up: the pinned Core predates the native retryable callback exception. MolliePayments now returns a sanitized HTTP 503 through that revision's standard callback error path. Its native claim can process the errored row again on redelivery. The chargeback regressions exercise this path on the pin and the native retry exception on newer Core.
 
 ## Lean-adapter validation — 2026-11-05
 

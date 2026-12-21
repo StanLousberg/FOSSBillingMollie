@@ -1109,6 +1109,9 @@ function mollieChargebackPage(object $ctx, string $paymentId, array $chargebacks
 }
 
 test('later native callbacks and reconciliation detect each partial chargeback and reversal once', function (): void {
+    $retryable = class_exists(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+        ? Box\Mod\Invoice\Exception\RetryableCallbackException::class
+        : InformationException::class;
     $ctx = molliePaymentContext();
     $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
     $ctx->status = 'paid';
@@ -1134,7 +1137,7 @@ test('later native callbacks and reconciliation detect each partial chargeback a
     $failingMail->shouldReceive('sendTemplate')->once()->ordered()->andReturnUsing($email->sendTemplate(...));
     $failingMail->shouldReceive('sendTemplate')->once()->ordered()->andThrow(new RuntimeException('fixture queue unavailable'));
     $ctx->services['email'] = $failingMail;
-    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow($retryable, 'Mollie chargebacks could not be verified or queued for staff review.')
         ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(1)
         ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(1);
     $ctx->services['email'] = $email;
@@ -1150,7 +1153,7 @@ test('later native callbacks and reconciliation detect each partial chargeback a
     $template = $ctx->em->getRepository(EmailTemplate::class)->findOneBy(['actionCode' => 'mod_molliepayments_chargeback']);
     $template->setEnabled(false);
     $ctx->em->flush();
-    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow($retryable, 'Mollie chargebacks could not be verified or queued for staff review.')
         ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(4);
     $template = $ctx->em->find(EmailTemplate::class, $template->getId());
     $template->setEnabled(true);
@@ -1169,6 +1172,9 @@ test('later native callbacks and reconciliation detect each partial chargeback a
 });
 
 test('chargeback review fails closed for an unrecorded or mismatched receipt and retries a provider outage', function (string $case): void {
+    $retryable = class_exists(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+        ? Box\Mod\Invoice\Exception\RetryableCallbackException::class
+        : InformationException::class;
     $ctx = molliePaymentContext();
     $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
     $ctx->status = 'paid';
@@ -1203,7 +1209,7 @@ test('chargeback review fails closed for an unrecorded or mismatched receipt and
             throw new RuntimeException('Unexpected third page');
         });
     }
-    $expected = in_array($case, ['unsettled', 'environment'], true) ? Payment_Exception::class : Box\Mod\Invoice\Exception\RetryableCallbackException::class;
+    $expected = in_array($case, ['unsettled', 'environment'], true) ? Payment_Exception::class : $retryable;
     $dynamicRequest = false;
     $ctx->responses[Mollie\Api\Http\Requests\DynamicGetRequest::class] = static function () use (&$dynamicRequest): never {
         $dynamicRequest = true;

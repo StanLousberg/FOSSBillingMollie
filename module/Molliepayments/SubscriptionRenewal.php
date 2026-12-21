@@ -11,7 +11,6 @@ use Box\Mod\Invoice\Entity\InvoiceItem;
 use Box\Mod\Invoice\Entity\PayGateway;
 use Box\Mod\Invoice\Entity\Subscription;
 use Box\Mod\Invoice\Entity\Transaction;
-use Box\Mod\Invoice\Exception\RetryableCallbackException;
 use Box\Mod\Invoice\Repository\InvoiceItemRepository;
 use Box\Mod\Molliepayments\Repository\AttemptRepository;
 use Box\Mod\Molliepayments\Support\Amount;
@@ -88,7 +87,7 @@ final class SubscriptionRenewal
             throw new \Payment_Exception('A committed native transaction claim is required.', [], 409);
         }
         if ($subscription === null && $attempt['subscription_terminated_at'] === null) {
-            throw new RetryableCallbackException('Mollie subscription registration is pending. Retry after subscription recovery.');
+            throw Support\CallbackFailure::retry('Mollie subscription registration is pending. Retry after subscription recovery.');
         }
         if (!$subscription instanceof Subscription || $subscription->getRelType() !== 'invoice'
             || $subscription->getRelId() !== $source->getId() || $subscription->getClientId() !== $client->getId()
@@ -175,7 +174,7 @@ final class SubscriptionRenewal
                         && !$this->hasPaidRenewal($order, $createdAt)) {
                         $target = $invoiceService->generateRenewalInvoiceForSubscriptionPayment($sid, $client->getId(), $gatewayId, $source->getId(), $tx->getId());
                         if ($em !== $this->di['em'] || !$em->isOpen()) {
-                            throw new RetryableCallbackException('Retry subscription receipt on the recovered database connection.');
+                            throw Support\CallbackFailure::retry('Retry subscription receipt on the recovered database connection.');
                         }
                     }
                     if ($target !== null && (!$order instanceof Order || !$this->matchesRenewal($target, $order, $subscription)
@@ -201,7 +200,7 @@ final class SubscriptionRenewal
                         try {
                             (new SubscriptionNotice($this->di))->failed($target, $sid, $payment, $order);
                         } catch (\Throwable) {
-                            throw new RetryableCallbackException('The Mollie subscription failure notice could not be queued. Retry this callback.');
+                            throw Support\CallbackFailure::retry('The Mollie subscription failure notice could not be queued. Retry this callback.');
                         }
                     }
                     $tx->setStatus(Transaction::STATUS_PROCESSED)->setError(null)->setErrorCode(null);
@@ -239,7 +238,7 @@ final class SubscriptionRenewal
                 // Core runs this inside its client credit lock and transaction, before recording the receipt.
                 $em->refresh($settlementInvoice, LockMode::PESSIMISTIC_WRITE);
                 if (!$this->coversBalance($settlementInvoice, $amount, $currency)) {
-                    throw new RetryableCallbackException('The renewal invoice changed before settlement. Retry to recheck allocation.');
+                    throw Support\CallbackFailure::retry('The renewal invoice changed before settlement. Retry to recheck allocation.');
                 }
             };
             if (!$invoiceService->recordGatewayPayment($tx, $client, $payment->id, $description, 'transaction', (string) $tx->getId(), prepareSettlement: $prepare)) {
