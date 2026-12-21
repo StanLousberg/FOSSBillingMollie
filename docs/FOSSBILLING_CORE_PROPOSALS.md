@@ -8,6 +8,12 @@ These are proposals only. No core changes or alternative billing services are im
 
 Let adapters identify their own refundable native receipts while Core validates the invoice, gateway and receipt association. Generalize the existing PayPal refund attempt and reconciliation support so Core can retain a durable request identity for asynchronous or uncertain refunds and record confirmed funds exactly once. Keep credit notes, receipt history and balance handling in Core. See [refund limitations](PAYMENTS.md#refund-limitations).
 
+## Gateway chargeback and reversal contract
+
+On installed Core `e2a9dbc91`, PayPal AutoPay maps chargebacks to invoice refunds. Its partial path uses an idempotent external-reversal reference on a custom-line credit note. Its full path can roll back renewed order terms, and a canceled reversal is referred to staff. Stripe and PayPalEmail provide no general chargeback contract on this revision or published 0.8.9. Core has no paired operation to record and reverse a chargeback against a canonical gateway receipt, including an unallocated renewal receipt. The native transaction callback and email queue are usable independently.
+
+A shared contract should preserve the original receipt and invoice history and apply provider chargeback and reversal references idempotently. Core should determine how each movement affects invoice allocations, credit notes and client funds, including partial and unallocated receipts. MolliePayments currently records callback review and queues notices for [manual reconciliation](PAYMENTS.md#chargeback-handling).
+
 ## Partial account-credit allocation
 
 Expose a native invoice operation that atomically allocates available credit to an invoice and returns the remaining amount. Core must own allocation identity, concurrent spending, reversals, audit entries and invoice locking. An adapter should receive an immutable external-payment amount, not manage wallet reservations. Define the behavior when credit arrives or another payment settles after external checkout creation.

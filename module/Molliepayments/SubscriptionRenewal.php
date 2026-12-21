@@ -50,6 +50,7 @@ final class SubscriptionRenewal
         $method = $payment->method instanceof \BackedEnum ? $payment->method->value : $payment->method;
         $status = $payment->status instanceof \BackedEnum ? $payment->status->value : $payment->status;
         $failed = in_array($status, ['failed', 'canceled', 'expired'], true);
+        $chargeback = $payment->hasChargebacks() || $payment->amountChargedBack !== null;
         $sequence = $payment->sequenceType instanceof \BackedEnum ? $payment->sequenceType->value : $payment->sequenceType;
         if ($environment !== 'test' || !$attempt || !is_array($request)
             || $attempt['status'] !== 'paid' || $attempt['settled_transaction_id'] === null
@@ -65,7 +66,7 @@ final class SubscriptionRenewal
         }
         $attempt = AttemptRepository::normalize($attempt);
         $authorized = $payments->assertAuthorization($attempt);
-        $payments->assertSettledTransaction($attempt);
+        $payments->assertSettledTransaction($attempt, requirePaidInvoice: !$chargeback);
         $first = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
         if (count($authorized['recurring_orders']) !== 1 || $authorized['one_time_orders'] !== []
             || (int) $authorized['recurring_orders'][0]['order_id'] !== (int) $attempt['subscription_order_id']
@@ -76,11 +77,11 @@ final class SubscriptionRenewal
         $source = $em->find(Invoice::class, (int) $attempt['invoice_id']);
         $client = $em->find(Client::class, (int) $attempt['client_id']);
         if (!$source instanceof Invoice || $source->getClientId() !== (int) $attempt['client_id']
-            || !$client instanceof Client || $source->getStatus() !== Invoice::STATUS_PAID
+            || !$client instanceof Client || (!$chargeback && $source->getStatus() !== Invoice::STATUS_PAID)
             || $invoiceService->getOrderIdFromInvoice($source->getId()) !== (int) $attempt['subscription_order_id']) {
             throw new \Payment_Exception('Subscription source invoice could not be verified.', [], 409);
         }
-        if ($tx->getStatus() === Transaction::STATUS_PROCESSED && $tx->getGatewayCompletionState() === Transaction::GATEWAY_COMPLETION_DONE) {
+        if (!$chargeback && $tx->getStatus() === Transaction::STATUS_PROCESSED && $tx->getGatewayCompletionState() === Transaction::GATEWAY_COMPLETION_DONE) {
             return;
         }
         if (!in_array($tx->getStatus(), [Transaction::STATUS_PROCESSING, Transaction::STATUS_PROCESSED], true) || $db->isTransactionActive()) {
@@ -94,6 +95,31 @@ final class SubscriptionRenewal
             || $subscription->getPeriod() !== $authorized['recurring_orders'][0]['period']) {
             throw new \Payment_Exception('Native subscription does not match the saved Mollie authorization.', [], 409);
         }
+        if ($chargeback) {
+            $receipt = $em->getRepository(ClientBalance::class)->findOneBy(['gatewayReceiptKey' => hash('sha256', $gatewayId . ':' . $payment->id)]);
+            $original = $receipt?->getGatewayTransactionId() === null ? null : $em->find(Transaction::class, $receipt->getGatewayTransactionId());
+            if ($original !== null) {
+                $em->refresh($original);
+            }
+            $invoice = $original?->getInvoice();
+            $deliveryInvoice = $tx->getInvoice()?->getId();
+            if ($status !== 'paid' || !$payment->isPaid() || !$original instanceof Transaction
+                || $receipt->getClient()?->getId() !== $client->getId()
+                || Amount::minor((string) $receipt->getAmount()) !== Amount::minor($payment->amount->value)
+                || $original->getStatus() !== Transaction::STATUS_PROCESSED || $original->getTxnStatus() !== 'paid'
+                || $original->getType() !== \Payment_Transaction::TXTYPE_PAYMENT || $original->getTxnId() !== $payment->id
+                || $original->getGateway()?->getId() !== $gatewayId || $original->getSId() !== $sid
+                || $original->getOriginalInvoiceId() !== $source->getId()
+                || $original->getCurrency() !== $payment->amount->currency
+                || Amount::minor((string) $original->getAmount()) !== Amount::minor($payment->amount->value)
+                || ($invoice !== null && ($invoice->getClientId() !== $client->getId() || $invoice->getCurrency() !== $original->getCurrency()))
+                || ($deliveryInvoice !== null && !in_array($deliveryInvoice, [$source->getId(), $invoice?->getId()], true))) {
+                throw new \Payment_Exception('Mollie chargeback requires a verified original subscription receipt.', [], 409);
+            }
+            $payments->reviewChargebacks($payment, $key, $attempt, $original, $tx);
+
+            return;
+        }
         if (!$failed && $status !== 'paid') {
             $tx->setTxnId($payment->id)->setSId($sid)->setTxnStatus($status)->setStatus(Transaction::STATUS_RECEIVED);
             $em->flush();
@@ -106,7 +132,7 @@ final class SubscriptionRenewal
         $currency = $payment->amount->currency;
         if ($createdAt === null || $createdAt > new \DateTimeImmutable('+5 minutes')
             || (!$failed && ($paidAt === null || $paidAt < $createdAt || $paidAt > new \DateTimeImmutable('+5 minutes')
-                || $amount <= 0 || !preg_match('/^[A-Z]{3}$/D', $currency) || $payment->hasRefunds() || $payment->hasChargebacks()))) {
+                || $amount <= 0 || !preg_match('/^[A-Z]{3}$/D', $currency) || $payment->hasRefunds()))) {
             throw new \Payment_Exception('Subscription receipt is missing valid paid evidence.', [], 409);
         }
 

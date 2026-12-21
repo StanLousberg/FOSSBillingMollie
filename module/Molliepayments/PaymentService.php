@@ -55,11 +55,22 @@ final class PaymentService
             throw new \Payment_Exception('Invalid reconciliation identifiers.', [], 400);
         }
         $attempt = $this->attempts->find($attemptId);
+        $gatewayId = (int) $attempt['gateway_id'];
+        $invoiceId = (int) $attempt['invoice_id'];
+        $query = ['invoice_id' => $invoiceId, 'attempt_id' => $attemptId, 'reconciliation_id' => bin2hex(random_bytes(16))];
+        if ($attempt['subscription_id'] !== null && $attempt['payment_id'] !== $paymentId) {
+            $em = $this->di['em'];
+            $receipt = $em->getRepository(ClientBalance::class)->findOneBy(['gatewayReceiptKey' => hash('sha256', $gatewayId . ':' . $paymentId)]);
+            $original = $receipt?->getGatewayTransactionId() === null ? null : $em->find(Transaction::class, $receipt->getGatewayTransactionId());
+            if (!$original instanceof Transaction || $original->getStatus() !== Transaction::STATUS_PROCESSED
+                || $original->getSId() !== $attempt['subscription_id'] || $original->getOriginalInvoiceId() !== $invoiceId) {
+                throw new \Payment_Exception('Subscription reconciliation requires an existing receipt for this attempt.', [], 409);
+            }
+            unset($query['attempt_id']);
+        }
 
         return (int) $this->di['mod_service']('Invoice', 'Transaction')->createAndProcess([
-            'invoice_id' => (int) $attempt['invoice_id'], 'gateway_id' => (int) $attempt['gateway_id'],
-            'get' => ['invoice_id' => (int) $attempt['invoice_id'], 'attempt_id' => $attemptId, 'reconciliation_id' => bin2hex(random_bytes(16))],
-            'post' => ['id' => $paymentId],
+            'invoice_id' => $invoiceId, 'gateway_id' => $gatewayId, 'get' => $query, 'post' => ['id' => $paymentId],
         ]);
     }
 
@@ -691,16 +702,16 @@ final class PaymentService
         }
     }
 
-    public function reconcileSubscriptionFailure(array $attempt, Payment $failure): string
+    public function reconcileSubscriptionFailure(array $attempt, ?Payment $failure, bool $reviewSiblings = true): string
     {
         $gatewayId = (int) $attempt['gateway_id'];
         $sid = $attempt['subscription_id'];
         try {
             $status = $this->subscriptionStatus($gatewayId, $sid, notifyTermination: true, failure: $failure);
-            (new CustomerService($this->di, $this->clientFactory))->withOnboardingCustomer($attempt['id'], function (array $mapping, MollieApiClient $client, string $lease) use ($attempt, $gatewayId, $sid): void {
+            (new CustomerService($this->di, $this->clientFactory))->withOnboardingCustomer($attempt['id'], function (array $mapping, MollieApiClient $client, string $lease) use ($attempt, $gatewayId, $sid, $reviewSiblings): void {
                 $snapshot = (new MandateSnapshotService($this->di, $this->clientFactory))
                     ->snapshot($mapping, $client, $lease, $attempt['mandate_id'], null);
-                if (!in_array($snapshot['status'], ['invalid', 'missing'], true)) {
+                if (!$reviewSiblings || !in_array($snapshot['status'], ['invalid', 'missing'], true)) {
                     return;
                 }
                 $siblings = $this->attempts->connection->fetchAllAssociative(
@@ -992,7 +1003,7 @@ final class PaymentService
             && $order->getActivatedAt() <= new \DateTimeImmutable();
     }
 
-    public function assertSettledTransaction(array $attempt): void
+    public function assertSettledTransaction(array $attempt, bool $requirePaidInvoice = true): Transaction
     {
         $transaction = $this->di['em']->find(Transaction::class, (int) $attempt['settled_transaction_id']);
         if ($transaction !== null) {
@@ -1003,7 +1014,7 @@ final class PaymentService
             $this->di['em']->refresh($invoice);
         }
         if (!$transaction instanceof Transaction || !$invoice instanceof Invoice
-            || $invoice->getStatus() !== Invoice::STATUS_PAID || (int) $invoice->getClientId() !== (int) $attempt['client_id']
+            || ($requirePaidInvoice && $invoice->getStatus() !== Invoice::STATUS_PAID) || (int) $invoice->getClientId() !== (int) $attempt['client_id']
             || $invoice->getCurrency() !== $attempt['currency']
             || $transaction->getStatus() !== Transaction::STATUS_PROCESSED
             || $transaction->getTxnStatus() !== 'paid' || $transaction->getType() !== \Payment_Transaction::TXTYPE_PAYMENT
@@ -1012,8 +1023,10 @@ final class PaymentService
             || (int) $transaction->getGateway()?->getId() !== (int) $attempt['gateway_id']
             || $transaction->getCurrency() !== $attempt['currency']
             || Amount::minor((string) $transaction->getAmount()) !== Amount::minor($attempt['amount'])) {
-            throw new \Payment_Exception('Mandate recovery requires the original successful native transaction.', [], 409);
+            throw new \Payment_Exception('The original successful native Mollie transaction could not be verified.', [], 409);
         }
+
+        return $transaction;
     }
 
     private function ownedInvoice(int $invoiceId): Invoice
@@ -1225,7 +1238,7 @@ final class PaymentService
                 throw new \Payment_Exception('Invalid Mollie callback transaction.', [], 409);
             }
             $this->di['em']->refresh($tx);
-            $payment = $this->fetchPayment($paymentId, $key, retryRenewal: true);
+            $payment = $this->fetchPayment($paymentId, $key, retryCallback: true);
             if ($payment->id !== $paymentId || !preg_match('/^sub_[A-Za-z0-9]{1,124}$/D', $payment->subscriptionId ?? '')) {
                 throw new \Payment_Exception('Invalid Mollie subscription payment callback.', [], 409);
             }
@@ -1253,20 +1266,31 @@ final class PaymentService
             || ($attempt['payment_id'] !== null && $attempt['payment_id'] !== $paymentId)) {
             throw new \Payment_Exception('Mollie callback does not match its local invoice, gateway or environment.', [], 409);
         }
-        if ($tx->getStatus() === Transaction::STATUS_PROCESSED) {
-            if ($tx->getInvoice() === null) {
-                throw new \Payment_Exception('Processed transaction history cannot be relinked. Use read-only diagnostics and operator review.', [], 409);
-            }
-
-            return;
-        }
-        if ($tx->getStatus() !== Transaction::STATUS_PROCESSING) {
+        if (!in_array($tx->getStatus(), [Transaction::STATUS_PROCESSING, Transaction::STATUS_PROCESSED], true)) {
             throw new \Payment_Exception('Transaction processing claim is required.', [], 409);
+        }
+        if ($tx->getStatus() === Transaction::STATUS_PROCESSED && $tx->getInvoice() === null) {
+            throw new \Payment_Exception('Processed transaction history cannot be relinked. Use read-only diagnostics and operator review.', [], 409);
         }
         if ($attempt['consent_version'] !== null && !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $key))) {
             throw new \Payment_Exception('Onboarding credential context changed. Operator reconciliation required.', [], 409);
         }
-        $payment = $this->fetchPayment($paymentId, $key);
+        $payment = $this->fetchPayment($paymentId, $key, retryCallback: $attempt['settled_transaction_id'] !== null);
+        if ($payment->hasChargebacks() || $payment->amountChargedBack !== null) {
+            $attempt = $this->attempts->find($attemptId);
+            if ($attempt['payment_id'] !== $paymentId || $attempt['settled_transaction_id'] === null
+                || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attemptId, $key))
+                || $this->validatePayment($attempt, $payment, receiptReview: true) !== 'paid' || $payment->resource !== 'payment') {
+                throw new \Payment_Exception('Mollie chargeback requires a verified original receipt.', [], 409);
+            }
+            $receipt = $this->assertSettledTransaction($attempt, requirePaidInvoice: false);
+            $this->reviewChargebacks($payment, $key, $attempt, $receipt, $tx);
+
+            return;
+        }
+        if ($tx->getStatus() === Transaction::STATUS_PROCESSED) {
+            return;
+        }
         $attempt = $this->synchronize($attempt, $payment);
         if ($attempt['status'] !== 'paid') {
             $this->attempts->connection->transactional(function () use ($tx, $attempt): void {
@@ -1303,6 +1327,42 @@ final class PaymentService
         (new MandateService($this->di, $this->clientFactory))->verify($attempt['id'], $payment);
         if ($attempt['consent_version'] !== null) {
             $this->trySubscriptionCreation($attempt['id']);
+        }
+    }
+
+    public function reviewChargebacks(Payment $payment, string $key, array $attempt, Transaction $receipt, Transaction $delivery): void
+    {
+        try {
+            $chargebacks = [];
+            foreach ($this->client($key)->paymentChargebacks->iteratorFor($payment) as $chargeback) {
+                $amount = Amount::minor($chargeback->amount->value);
+                if ($chargeback->resource !== 'chargeback' || $chargeback->paymentId !== $payment->id
+                    || !preg_match('/^chb_[A-Za-z0-9]{1,120}$/D', $chargeback->id)
+                    || $chargeback->amount->currency !== $payment->amount->currency || $amount <= 0
+                    || $amount > Amount::minor($payment->amount->value)) {
+                    throw new \UnexpectedValueException();
+                }
+                $chargebacks[] = $chargeback;
+            }
+            if ($chargebacks === []) {
+                throw new \UnexpectedValueException();
+            }
+            $notice = new SubscriptionNotice($this->di);
+            foreach ($chargebacks as $chargeback) {
+                $notice->chargeback($chargeback, $receipt, (int) $attempt['client_id'], $attempt['subscription_id']);
+            }
+        } catch (\Throwable) {
+            throw new RetryableCallbackException('Mollie chargebacks could not be verified or queued for staff review. Retry this callback.');
+        }
+        if ($attempt['subscription_id'] !== null) {
+            $this->reconcileSubscriptionFailure($attempt, null, reviewSiblings: false);
+        }
+        if ($delivery->getStatus() === Transaction::STATUS_PROCESSING) {
+            $delivery->setTxnId($payment->id)->setTxnStatus('chargeback_review')->setAmount('0.00')
+                ->setCurrency($payment->amount->currency)->setType(\Payment_Transaction::TXTYPE_UNKNOWN)
+                ->setStatus(Transaction::STATUS_PROCESSED)->setNote('Mollie chargeback reviewed against receipt #' . $receipt->getId() . '. Manual financial reconciliation required.')
+                ->setError(null)->setErrorCode(null);
+            $this->di['em']->flush();
         }
     }
 
@@ -1419,7 +1479,7 @@ final class PaymentService
     }
 
     /** Shared authenticated payment checks for settlement and mandate recovery. */
-    public function validatePayment(array $attempt, Payment $payment): string
+    public function validatePayment(array $attempt, Payment $payment, bool $receiptReview = false): string
     {
         $payload = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
         $first = ($payload['sequenceType'] ?? null) === 'first';
@@ -1454,7 +1514,7 @@ final class PaymentService
         if ($status === 'paid' && !$payment->isPaid()) {
             throw new \Payment_Exception('Mollie payment has no confirmed paid timestamp.', [], 409);
         }
-        if ($payment->hasRefunds() || $payment->hasChargebacks()) {
+        if (!$receiptReview && ($payment->hasRefunds() || $payment->hasChargebacks() || $payment->amountChargedBack !== null)) {
             throw new \Payment_Exception('Refunded or charged-back Mollie payments require manual reconciliation.', [], 409);
         }
 
@@ -1488,9 +1548,9 @@ final class PaymentService
         });
     }
 
-    private function fetchPayment(string $id, string $key, bool $retryRenewal = false): Payment
+    private function fetchPayment(string $id, string $key, bool $retryCallback = false): Payment
     {
-        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)), $retryRenewal);
+        return $this->provider(fn (): Payment => $this->client($key)->send(new GetPaymentRequest($id)), $retryCallback);
     }
 
     private function client(string $key): MollieApiClient
@@ -1498,7 +1558,7 @@ final class PaymentService
         return $this->clientFactory !== null ? ($this->clientFactory)($key) : MollieClientFactory::create($key);
     }
 
-    private function provider(\Closure $request, bool $retryRenewal = false): Payment
+    private function provider(\Closure $request, bool $retryCallback = false): Payment
     {
         try {
             MollieClientFactory::bootSdk();
@@ -1506,9 +1566,9 @@ final class PaymentService
             return $request();
         } catch (\Throwable $error) {
             // No previous exception: host logging may serialize its request and credentials.
-            if ($retryRenewal && ($error instanceof NetworkRequestException
+            if ($retryCallback && ($error instanceof NetworkRequestException
                 || ($error instanceof RequestException && (in_array($error->getStatusCode(), [408, 429], true) || $error->getStatusCode() >= 500)))) {
-                throw new RetryableCallbackException('Mollie renewal payment verification is temporarily unavailable. Retry this callback.');
+                throw new RetryableCallbackException('Mollie callback payment verification is temporarily unavailable. Retry this callback.');
             }
             throw new \Payment_Exception('Mollie is unavailable. The payment attempt is preserved; please retry later.', [], 503);
         }

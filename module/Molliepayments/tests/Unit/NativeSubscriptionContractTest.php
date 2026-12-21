@@ -675,9 +675,9 @@ function mollieSubscriptionNoticeMail(object $ctx): EmailService
     $ctx->em->persist($other);
     $ctx->em->flush();
     $ctx->services['staff'] = Mockery::mock(Box\Mod\Staff\Service::class);
-    $ctx->services['staff']->shouldReceive('hasPermission')->with($reader, 'invoice', 'view')->andReturn(true);
-    $ctx->services['staff']->shouldReceive('hasPermission')->with($second, 'invoice', 'view')->andReturn(true);
-    $ctx->services['staff']->shouldReceive('hasPermission')->with($other, 'invoice', 'view')->andReturn(false);
+    $allowed = [$reader->getId(), $second->getId()];
+    $ctx->services['staff']->shouldReceive('hasPermission')->with(Mockery::type($adminClass), 'invoice', 'view')
+        ->andReturnUsing(static fn ($admin): bool => in_array($admin->getId(), $allowed, true));
     $ctx->di['api_guest'] = Mockery::mock()->shouldReceive('system_company')->andReturn([])->getMock();
     $ctx->di['mod'] = $ctx->di->protect(static fn (string $module) => Mockery::mock()->shouldReceive('getConfig')->andReturn([])->getMock());
     $ctx->di['twig_factory'] = new TwigFactory($ctx->di);
@@ -1090,3 +1090,171 @@ test('failed subscription payments retain the native renewal and reconcile throu
         ->and(mollieBalance($ctx))->toBe($case === 'late' ? 1234 : 0)
         ->and($ctx->em->getRepository(Box\Mod\Client\Entity\ClientBalance::class)->count(['type' => 'transaction']))->toBe(2);
 })->with(['retry', 'late', 'overlap', 'out-of-order', 'outage', 'terminated', 'shared']);
+
+function mollieChargebackPage(object $ctx, string $paymentId, array $chargebacks): void
+{
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedPaymentChargebacksRequest::class] = static function ($pending) use ($paymentId, $chargebacks) {
+        $uri = $pending->createPsrRequest()->getUri();
+        expect($uri->getPath())->toEndWith('/payments/' . $paymentId . '/chargebacks')
+            ->and($uri->getQuery())->not->toContain('testmode');
+
+        return Mollie\Api\Fake\MockResponse::ok([
+            '_embedded' => ['chargebacks' => array_map(static fn (array $chargeback) => $chargeback + [
+                'resource' => 'chargeback', 'paymentId' => $paymentId,
+                'amount' => ['currency' => 'EUR', 'value' => '2.00'], 'createdAt' => '2025-01-30T00:00:00+00:00',
+            ], $chargebacks)],
+            '_links' => ['next' => null],
+        ]);
+    };
+}
+
+test('later native callbacks and reconciliation detect each partial chargeback and reversal once', function (): void {
+    $ctx = molliePaymentContext();
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
+    $ctx->status = 'paid';
+    $id = 'tr_disposable123';
+    $attempt = mollieAttempt($ctx);
+    $delivery = [
+        'invoice_id' => $ctx->invoice->getId(), 'gateway_id' => $ctx->gateway->getId(),
+        'get' => ['invoice_id' => $ctx->invoice->getId(), 'attempt_id' => $attempt['id']],
+        'post' => ['id' => $id], 'server' => ['REQUEST_TIME_FLOAT' => 999.1],
+    ];
+    $receiptId = $ctx->transactionService->createAndProcess($delivery);
+    $receipt = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $receiptId);
+    $email = mollieSubscriptionNoticeMail($ctx);
+    $ctx->mutatePayment = static function (array $payment): array {
+        $payment['_links']['chargebacks'] = ['href' => 'https://api.mollie.com/v2/payments/tr_disposable123/chargebacks'];
+
+        return $payment;
+    };
+    $chargebacks = [['id' => 'chb_partial'], ['id' => 'chb_second', 'amount' => ['currency' => 'EUR', 'value' => '3.50']]];
+    mollieChargebackPage($ctx, $id, $chargebacks);
+    $delivery['server']['REQUEST_TIME_FLOAT'] = 1000.1;
+    $failingMail = Mockery::mock(EmailService::class);
+    $failingMail->shouldReceive('sendTemplate')->once()->ordered()->andReturnUsing($email->sendTemplate(...));
+    $failingMail->shouldReceive('sendTemplate')->once()->ordered()->andThrow(new RuntimeException('fixture queue unavailable'));
+    $ctx->services['email'] = $failingMail;
+    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(1)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(1);
+    $ctx->services['email'] = $email;
+    $deliveryId = $ctx->transactionService->createAndProcess($delivery);
+    expect($deliveryId)->not->toBe($receiptId)
+        ->and($ctx->transactionService->createAndProcess($delivery))->toBe($deliveryId)
+        ->and($ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $deliveryId)->getTxnStatus())->toBe('chargeback_review');
+    $ctx->payments->reconcile($attempt['id'], $id);
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(4);
+    $chargebacks[0]['reversedAt'] = '2025-02-01T00:00:00+00:00';
+    mollieChargebackPage($ctx, $id, $chargebacks);
+    $delivery['server']['REQUEST_TIME_FLOAT'] = 1001.1;
+    $template = $ctx->em->getRepository(EmailTemplate::class)->findOneBy(['actionCode' => 'mod_molliepayments_chargeback']);
+    $template->setEnabled(false);
+    $ctx->em->flush();
+    expect(fn () => $ctx->transactionService->createAndProcess($delivery))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(4);
+    $template = $ctx->em->find(EmailTemplate::class, $template->getId());
+    $template->setEnabled(true);
+    $ctx->em->flush();
+    $ctx->payments->reconcile($attempt['id'], $id);
+    $ctx->transactionService->createAndProcess($delivery);
+    $messages = $ctx->em->getRepository(QueuedEmail::class)->findBy([], ['id' => 'ASC']);
+    $receipt = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $receiptId);
+    expect($messages)->toHaveCount(6)
+        ->and($messages[4]->getSubject())->toContain('Mollie chargeback reversed', 'chb_partial')
+        ->and($messages[4]->getContent())->toContain('2.00 EUR', 'Reconcile it manually', $id)
+        ->and($ctx->invoice->getStatus())->toBe(Invoice::STATUS_PAID)
+        ->and($receipt->getTxnStatus())->toBe('paid')
+        ->and($receipt->getAmount())->toBe('12.34')
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(2);
+});
+
+test('chargeback review fails closed for an unrecorded or mismatched receipt and retries a provider outage', function (string $case): void {
+    $ctx = molliePaymentContext();
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
+    $ctx->status = 'paid';
+    if ($case !== 'unsettled') {
+        mollieWebhook($ctx);
+    }
+    mollieSubscriptionNoticeMail($ctx);
+    $ctx->mutatePayment = static function (array $payment) use ($case): array {
+        $payment['amountChargedBack'] = ['currency' => 'EUR', 'value' => '2.00'];
+        if ($case === 'environment') {
+            $payment['mode'] = 'live';
+        }
+
+        return $payment;
+    };
+    mollieChargebackPage($ctx, 'tr_disposable123', [['id' => 'chb_partial', 'paymentId' => 'tr_unrelated']]);
+    if ($case === 'provider') {
+        $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedPaymentChargebacksRequest::class] = Mollie\Api\Fake\MockResponse::error(503, 'Private provider failure', $ctx->key);
+    }
+    $expected = in_array($case, ['provider', 'unrelated'], true) ? Box\Mod\Invoice\Exception\RetryableCallbackException::class : Payment_Exception::class;
+    expect(fn () => mollieWebhook($ctx))->toThrow($expected)
+        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(0)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe($case === 'unsettled' ? 0 : 2);
+    if ($case === 'provider') {
+        mollieChargebackPage($ctx, 'tr_disposable123', [['id' => 'chb_partial']]);
+        mollieWebhook($ctx);
+        expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(2);
+    }
+})->with(['unsettled', 'environment', 'unrelated', 'provider']);
+
+test('subscription chargebacks preserve the renewal receipt and reconcile only its verified subscription and mandate', function (string $mandateStatus): void {
+    $ctx = mollieNativeSubscriptionContext();
+    mollieFirst($ctx);
+    $ctx->status = 'paid';
+    mollieWebhook($ctx);
+    $ctx->order->setStatus('active')->setExpiresAt(new DateTimeImmutable('2025-01-15'));
+    $ctx->em->flush();
+    $subscription = mollieNativeRegisterSubscription($ctx);
+    mollieRenewalAttempt($ctx, '2025-01-15');
+    $items = Mockery::mock(Box\Mod\Invoice\ServiceInvoiceItem::class)->makePartial();
+    $items->setDi($ctx->di);
+    $items->shouldReceive('executeTask')->andReturn(true);
+    $ctx->services['invoice/invoiceitem'] = $items;
+    mollieSubscriptionNoticeMail($ctx);
+    $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
+    $receipt = mollieRenewalCallback($ctx, 'tr_disputedRenewal', '2025-01-15');
+    $ctx->transactionService->processAndCatchErrors($receipt->getId());
+    expect($receipt->getTxnStatus())->toBe('paid');
+    $balanceCount = $ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance');
+    $expiry = $ctx->order->getExpiresAt();
+    $ctx->mandateStatus = $mandateStatus;
+    $ctx->responses[Mollie\Api\Http\Requests\GetSubscriptionRequest::class] = static function ($pending) use ($ctx) {
+        expect($pending->createPsrRequest()->getUri()->getPath())->toEndWith('/subscriptions/sub_disposable');
+
+        return Mollie\Api\Fake\MockResponse::ok([
+            'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => 'active', 'mode' => 'test',
+            'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable',
+            'metadata' => ['subscription_attempt' => mollieAttempt($ctx)['id']],
+            '_links' => ['profile' => ['href' => 'https://api.mollie.com/v2/profiles/pfl_disposable']],
+        ]);
+    };
+    $attempt = mollieAttempt($ctx);
+    expect(fn () => $ctx->payments->reconcile($attempt['id'], 'tr_unrelatedRenewal'))->toThrow(Payment_Exception::class);
+    for ($i = 0; $i < 2; ++$i) {
+        $delivery = mollieRenewalCallback($ctx, 'tr_disputedRenewal', '2025-01-15');
+        $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::ok([
+            'resource' => 'payment', 'id' => $receipt->getTxnId(), 'status' => 'paid', 'mode' => 'test', 'sequenceType' => 'recurring',
+            'subscriptionId' => 'sub_disposable', 'profileId' => 'pfl_disposable', 'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable',
+            'amount' => ['currency' => 'EUR', 'value' => '12.34'], 'amountChargedBack' => ['currency' => 'EUR', 'value' => '2.00'],
+            'paidAt' => '2025-01-15T00:05:00+00:00',
+        ]);
+        mollieChargebackPage($ctx, $receipt->getTxnId(), [['id' => 'chb_renewal']]);
+        if ($i === 0) {
+            $ctx->transactionService->processAndCatchErrors($delivery->getId());
+        } else {
+            $deliveryId = $ctx->payments->reconcile($attempt['id'], $receipt->getTxnId());
+            $delivery = $ctx->em->find(Box\Mod\Invoice\Entity\Transaction::class, $deliveryId);
+        }
+        expect($delivery->getTxnStatus())->toBe('chargeback_review');
+    }
+    $messages = $ctx->em->getRepository(QueuedEmail::class)->findAll();
+    expect($messages)->toHaveCount(2)
+        ->and($messages[0]->getContent())->toContain('sub_disposable', '#' . $receipt->getId())
+        ->and($ctx->db->fetchOne('SELECT status FROM molliepayments_mandate'))->toBe($mandateStatus)
+        ->and($subscription->getStatus())->toBe('active')
+        ->and($ctx->order->getExpiresAt())->toEqual($expiry)
+        ->and($receipt->getInvoice()?->getStatus())->toBe(Invoice::STATUS_PAID)
+        ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe($balanceCount);
+})->with(['valid', 'invalid']);
