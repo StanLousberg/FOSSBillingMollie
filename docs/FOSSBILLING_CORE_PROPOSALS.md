@@ -4,6 +4,10 @@ Issue #10 Phase 1 reproduces the source-invoice ownership mismatch, payment init
 
 These are proposals only. No core changes or alternative billing services are implemented in MolliePayments. Each capability would also benefit Stripe, PayPal, Adyen and other gateways.
 
+## Gateway refund contract
+
+Let adapters identify their own refundable native receipts while Core validates the invoice, gateway and receipt association. Generalize the existing PayPal refund attempt and reconciliation support so Core can retain a durable request identity for asynchronous or uncertain refunds and record confirmed funds exactly once. Keep credit notes, receipt history and balance handling in Core. See [refund limitations](PAYMENTS.md#refund-limitations).
+
 ## Partial account-credit allocation
 
 Expose a native invoice operation that atomically allocates available credit to an invoice and returns the remaining amount. Core must own allocation identity, concurrent spending, reversals, audit entries and invoice locking. An adapter should receive an immutable external-payment amount, not manage wallet reservations. Define the behavior when credit arrives or another payment settles after external checkout creation.
