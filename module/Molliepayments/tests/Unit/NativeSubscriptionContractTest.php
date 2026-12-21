@@ -997,6 +997,15 @@ test('failed subscription payments retain the native renewal and reconcile throu
     if (in_array($case, ['terminated', 'shared'], true)) {
         expect($ctx->db->fetchOne('SELECT subscription_terminated_at FROM molliepayments_attempt WHERE subscription_id = ?', ['sub_disposable']))->not->toBeNull()
             ->and($ctx->db->fetchOne('SELECT status FROM molliepayments_mandate'))->toBe($case === 'shared' ? 'invalid' : 'valid');
+        $ctx->em->refresh($renewal);
+        expect($renewal->isSubscriptionPaymentDraft())->toBeTrue();
+        $late = mollieRenewalCallback($ctx, 'tr_paidAfterTermination', '2025-01-17');
+        $ctx->transactionService->preProcessTransaction($late);
+        $ctx->em->refresh($ctx->order);
+        expect($late->getInvoice())->toBeNull()
+            ->and($renewal->getStatus())->toBe('unpaid')
+            ->and($ctx->order->getExpiresAt()->format('Y-m-d'))->toBe('2025-01-15')
+            ->and(mollieBalance($ctx))->toBe(1234);
         if ($case === 'shared') {
             expect($ctx->em->find(Subscription::class, $siblingId)->getStatus())->toBe('canceled');
         }
