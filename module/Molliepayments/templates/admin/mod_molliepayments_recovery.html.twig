@@ -11,17 +11,6 @@
     cleanup: 'Customer deletion incomplete',
     customer_mapping: 'Customer mapping requires review'
 } %}
-{% set reasons = {
-    native_renewal: 'The provider receipt was verified. Native processing or completion still requires review.',
-    unknown_write: 'Mollie may have accepted the original request.',
-    creation_blocked: 'The original creation request requires reconciliation before checkout can continue.',
-    request_rejected: 'Mollie rejected the saved subscription request.',
-    retry_expired: 'The automatic recovery window has expired.',
-    mandate_review: 'The mandate could not be verified within the recovery window or its saved context needs review.',
-    mandate_invalid: 'Mollie reported an invalid or unavailable mandate.',
-    cleanup_blocked: 'The recovery window elapsed or the saved provider context needs review.',
-    context_changed: 'The saved Mollie profile no longer matches.'
-} %}
 {% block meta_title %}{{ 'MolliePayments recovery'|trans }}{% endblock %}
 {% block breadcrumbs %}
 <ol class="breadcrumb">
@@ -36,14 +25,14 @@
     </div>
     {% if record is defined %}
         <div class="card-body">
-            {% if record.reason %}<p>{{ reasons[record.reason]|trans }}</p>{% endif %}
+            <p>{{ record.reason_text|trans }}</p>
             <dl class="row">
                 {% set fields = {
                     'Record ID': record.id, 'Invoice': record.invoice_id, 'Client ID': record.client_id,
                     'Gateway ID': record.gateway_id, 'Environment': record.environment, 'Mollie payment': record.payment_id,
                     'Mollie renewal payment': record.renewal_payment_id, 'Native transaction': record.transaction_id,
                     'Mollie customer': record.customer_id, 'Mollie subscription': record.subscription_id, 'Mollie mandate': record.mandate_id,
-                    'Last update': record.updated_at, 'Next recorded retry': record.retry_at
+                    'Last update': record.updated_at, 'Next recorded retry': record.retry_at ?? (record.scheduled ? 'Scheduled'|trans : 'Operator review'|trans)
                 } %}
                 {% for label, value in fields %}
                     {% if value is not null %}
@@ -62,7 +51,11 @@
                 <p>{{ 'Check the subscription status in Mollie, then retry cancellation on the matching FOSSBilling subscription. Confirm the provider and native records both show termination.'|trans }}</p>
             {% elseif record.problem in ['provisioning', 'subscription_status'] %}
                 <p>{{ 'Compare the saved invoice and subscription with the Mollie schedule. If the subscription already exists, preserve its original ID and reconcile the native registration using the saved request.'|trans }}</p>
-                <code class="text-break">php module/Molliepayments/bin/reconcile-subscription.php /path/to/FOSSBilling/src {{ record.id }}</code>
+                {% if record.has_subscription_request and record.reason != 'request_rejected' %}
+                    <code class="text-break">php module/Molliepayments/bin/reconcile-subscription.php /path/to/FOSSBilling/src {{ record.id }}</code>
+                {% else %}
+                    <p>{{ 'Correct the invoice, order or gateway prerequisite and review the saved authorization before resuming provisioning.'|trans }}</p>
+                {% endif %}
             {% elseif record.problem == 'mandate' %}
                 <p>{{ 'Check the original payment and mandate in Mollie and review the customer mandate in FOSSBilling. Keep the paid invoice separate from any new authorization.'|trans }}</p>
             {% elseif record.problem == 'cleanup' %}
@@ -80,11 +73,11 @@
                 <tbody>
                     {% for row in rows %}
                         <tr>
-                            <td><a href="{{ ('molliepayments/recovery/' ~ row.record_type ~ '/' ~ row.id)|url }}">{{ problems[row.problem]|trans }}</a></td>
+                            <td><a href="{{ ('molliepayments/recovery/' ~ row.record_type ~ '/' ~ row.id)|url }}?problem={{ row.problem }}{% if row.transaction_id %}&amp;transaction={{ row.transaction_id }}{% endif %}">{{ problems[row.problem]|trans }}</a></td>
                             <td>{{ row.invoice_id ? ('Invoice'|trans ~ ' #' ~ row.invoice_id) : ('Client ID'|trans ~ ' ' ~ row.client_id) }}</td>
                             <td>{{ row.environment }}</td>
                             <td class="d-none d-md-table-cell">{{ row.updated_at }}</td>
-                            <td class="d-none d-md-table-cell">{{ row.retry_at ?? '—' }}</td>
+                            <td class="d-none d-md-table-cell">{{ row.retry_at ?? (row.scheduled ? 'Scheduled'|trans : 'Operator review'|trans) }}</td>
                         </tr>
                     {% else %}
                         <tr><td colspan="5">{{ 'No MolliePayments recovery records need attention.'|trans }}</td></tr>

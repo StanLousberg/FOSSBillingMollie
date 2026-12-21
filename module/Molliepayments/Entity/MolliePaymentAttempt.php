@@ -131,4 +131,6 @@ class MolliePaymentAttempt
 
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     public ?\DateTimeImmutable $recoveryNoticeAt = null;
+    #[ORM\Column(length: 40, nullable: true)]
+    public ?string $subscriptionFailure = null;
 }

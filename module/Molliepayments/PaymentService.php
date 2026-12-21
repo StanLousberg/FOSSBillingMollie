@@ -178,7 +178,7 @@ final class PaymentService
         if ($attempt && in_array($attempt['status'], self::TERMINAL_STATUSES, true)) {
             $status = 'payment_failed';
         }
-        if ($attempt && (!in_array($attempt['error'], [null, 'subscription_activation_pending', 'subscription_status_pending'], true) || $status === 'manual_review')) {
+        if ($attempt && (!in_array($attempt['error'], [null, 'subscription_activation_pending', 'subscription_status_pending', 'subscription_recovery_blocked', 'subscription_status_blocked', 'subscription_cancel_blocked'], true) || $status === 'manual_review')) {
             $status = 'manual_review';
             $canPay = false;
         } elseif ($invoice->getStatus() === Invoice::STATUS_PAID && $status === 'not_started') {
@@ -709,7 +709,14 @@ final class PaymentService
                     ]);
                 }
                 $subscriptions = new SubscriptionCreation($this->di, $this->attempts);
-                $status = $subscriptions->status($attempt, $this->client($key), $cancel);
+                try {
+                    $status = $subscriptions->status($attempt, $this->client($key), $cancel);
+                } catch (\Throwable $error) {
+                    if ($cancel && $attempt['subscription_terminated_at'] === null) {
+                        $subscriptions->recoveryFailure($attempt['id'], $error);
+                    }
+                    throw $error;
+                }
                 if ($status === 'canceled') {
                     $subscriptions->confirmTermination($attempt, $native, $notifyTermination, $failure);
                 } elseif ($native->getStatus() !== $status) {
@@ -864,10 +871,37 @@ final class PaymentService
                 return;
             }
 
+            $newEnrollment = $attempt['subscription_request'] === null;
+            try {
+                $original = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
+                $context = json_decode($attempt['consent_scope'] ?? 'null', true, 512, JSON_THROW_ON_ERROR);
+            } catch (\JsonException) {
+                if (!$newEnrollment || str_contains($attempt['request'], '"subscription_enrollment":"1"')) {
+                    $this->attempts->blockSubscriptionRecovery($id, 'consent_conflict');
+                }
+
+                return;
+            }
+            if ($newEnrollment) {
+                if (($original['metadata']['subscription_enrollment'] ?? null) !== '1'
+                    || ($reconcile && !\Payment_Adapter_MolliePayments::supportsNativeSubscriptionCheckout())) {
+                    return;
+                }
+                if (($context['test_subscription'] ?? false) !== true) {
+                    $this->attempts->blockSubscriptionRecovery($id, 'consent_conflict');
+
+                    return;
+                }
+            }
+            if ($attempt['subscription_request'] !== null && $attempt['subscription_retry_at'] !== null
+                && $attempt['subscription_retry_at'] > Support\Timestamps::now()) {
+                return;
+            }
+
             if ($reconcile && $attempt['error'] !== 'subscription_rejected') {
                 $now = Support\Timestamps::now();
                 $started = $attempt['subscription_recovery_started_at'] ?? $now;
-                if ((!$operator && in_array($attempt['error'], ['subscription_recovery_expired', 'subscription_cancel_expired'], true))
+                if ((!$operator && in_array($attempt['error'], ['subscription_recovery_expired', 'subscription_cancel_expired', 'subscription_recovery_blocked', 'subscription_cancel_blocked', 'subscription_status_blocked'], true))
                     || ($attempt['subscription_retry_at'] !== null && $attempt['subscription_retry_at'] > $now)) {
                     return;
                 }
@@ -883,29 +917,30 @@ final class PaymentService
                     'subscription_retry_at' => Support\Timestamps::retryAt($failures),
                 ]);
             }
-            $original = json_decode($attempt['request'], true, 512, JSON_THROW_ON_ERROR);
             if ($attempt['subscription_request'] !== null && $attempt['error'] !== 'subscription_rejected') {
                 if (!$reconcile && $attempt['subscription_id'] !== null && $this->di['mod_service']('Invoice', 'Subscription')->getSubscriptionRepository()
                     ->findOneBy(['sid' => $attempt['subscription_id'], 'payGateway' => (int) $attempt['gateway_id'], 'relType' => 'invoice', 'relId' => (int) $attempt['invoice_id']])) {
                     return;
                 }
                 $this->attempts->update($id, []);
-                [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
-                if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
-                    throw new \Payment_Exception('Subscription recovery credential context changed.', [], 409);
-                }
                 try {
-                    (new SubscriptionCreation($this->di, $this->attempts))->recover($attempt, $gateway, $this->client($key));
-                } catch (Support\ProviderUnavailableException $error) {
-                    if ($reconcile && $error->retryAfterSeconds > 0) {
-                        $this->attempts->update($id, ['subscription_retry_at' => Support\Timestamps::retryAt($failures, $error->retryAfterSeconds)]);
-                    }
+                    [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+                } catch (\Payment_Exception $error) {
+                    $this->attempts->blockSubscriptionRecovery($id, 'provider_context_conflict');
                     throw $error;
                 }
+                if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
+                    $this->attempts->blockSubscriptionRecovery($id, 'provider_context_conflict');
+                    throw new \Payment_Exception('Subscription recovery credential context changed.', [], 409);
+                }
+                (new SubscriptionCreation($this->di, $this->attempts))->recover($attempt, $gateway, $this->client($key));
 
-                $this->attempts->update($id, ['subscription_retry_at' => null, 'subscription_retries' => null, 'subscription_recovery_started_at' => null]);
-                if (in_array($attempt['error'], ['subscription_status_pending', 'subscription_recovery_expired'], true)) {
+                $this->attempts->update($id, ['subscription_retry_at' => null, 'subscription_retries' => null, 'subscription_recovery_started_at' => null, 'subscription_failure' => null]);
+                if (in_array($attempt['error'], ['subscription_status_pending', 'subscription_status_blocked', 'subscription_recovery_expired', 'subscription_recovery_blocked'], true)) {
                     $this->attempts->connection->update(AttemptRepository::TABLE, ['error' => null], ['id' => $id, 'error' => $attempt['error']]);
+                    $problem = in_array($attempt['error'], ['subscription_status_pending', 'subscription_status_blocked'], true)
+                        ? 'subscription_status' : 'provisioning';
+                    RecoveryService::resolve($db, 'payment', $id, $problem);
                 }
 
                 return;
@@ -921,18 +956,18 @@ final class PaymentService
                 }
                 $this->attempts->update($id, []);
             }
-            if ((json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR)['test_subscription'] ?? false) !== true) {
+            if (($context['test_subscription'] ?? false) !== true) {
                 return;
             }
             $invoice = $this->di['em']->find(Invoice::class, (int) $attempt['invoice_id']);
             if (!$invoice instanceof Invoice) {
-                $this->subscriptionProgress($attempt, 'The original native invoice no longer exists. Review the saved authorization.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'missing_invoice');
 
                 return;
             }
             $this->di['em']->refresh($invoice);
             if ($invoice->getStatus() !== Invoice::STATUS_PAID) {
-                $this->subscriptionProgress($attempt, 'The native invoice is no longer paid.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'missing_invoice');
 
                 return;
             }
@@ -944,26 +979,35 @@ final class PaymentService
             }
             $order = $nativeOrderId === null ? null : $this->di['em']->find(Order::class, $nativeOrderId);
             if (!$order instanceof Order) {
-                $this->subscriptionProgress($attempt, 'The original native order no longer exists.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'missing_order');
 
                 return;
             }
             $this->di['em']->refresh($order);
             if (!$this->subscriptionOrderIsActive($order)) {
-                $this->subscriptionProgress($attempt, 'Waiting for an activated order. Native order status is ' . $order->getStatus() . '.');
+                if (in_array($order->getStatus(), [Order::STATUS_CANCELED, Order::STATUS_FAILED_SETUP], true)) {
+                    $this->attempts->blockSubscriptionRecovery($id, 'order_inactive');
+                } else {
+                    $this->attempts->update($id, ['subscription_failure' => 'order_activation']);
+                }
 
                 return;
             }
             $scope = Support\RecurringEligibility::scope($this->di['em'], $invoice);
             $terms = $this->subscriptionTerms($invoice, $scope);
             if ($terms === null) {
-                $this->subscriptionProgress($attempt, 'Native invoice or order is ineligible, or the order already has a subscription.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'consent_conflict');
 
                 return;
             }
-            $authorized = $this->assertAuthorization($attempt);
+            try {
+                $authorized = $this->assertAuthorization($attempt);
+            } catch (\Payment_Exception $error) {
+                $this->attempts->blockSubscriptionRecovery($id, 'consent_conflict');
+                throw $error;
+            }
             if (!$this->subscriptionAuthorizationMatches($invoice, $order, $attempt, $authorized)) {
-                $this->subscriptionProgress($attempt, 'The current order or recurring amount does not match the saved consent.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'consent_conflict');
 
                 return;
             }
@@ -975,19 +1019,22 @@ final class PaymentService
             $request = $this->subscriptionRequest($invoice, $terms, $attempt);
             if ($request === null) {
                 $date = $order->getExpiresAt()?->format('Y-m-d');
-                $reason = $date === null || $date <= date('Y-m-d')
-                    ? 'The first collection date is missing or has elapsed. Review the native order expiry.'
-                    : 'Check the original native invoice, order and invoice total.';
-                $this->subscriptionProgress($attempt, $reason);
+                $this->attempts->blockSubscriptionRecovery($id, $date === null || $date <= date('Y-m-d') ? 'collection_date' : 'consent_conflict');
 
                 return;
             }
-            [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+            try {
+                [$gateway, $environment, $key] = $this->gateway((int) $attempt['gateway_id']);
+            } catch (\Payment_Exception $error) {
+                $this->attempts->blockSubscriptionRecovery($id, 'provider_context_conflict');
+                throw $error;
+            }
             if ($environment !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $id, $key))) {
+                $this->attempts->blockSubscriptionRecovery($id, 'provider_context_conflict');
                 throw new \Payment_Exception('Subscription credential context changed.', [], 409);
             }
             if (!$gateway->isAllowRecurrent()) {
-                $this->subscriptionProgress($attempt, 'Automatic subscriptions are disabled for the saved gateway. Check Test mode and Allow subscriptions.');
+                $this->attempts->blockSubscriptionRecovery($attempt['id'], 'gateway_disabled');
 
                 return;
             }
@@ -1011,7 +1058,7 @@ final class PaymentService
                 $mandate = $mandates->write($mapping, $lease, fn () => $mandates->find($mapping['id'], $attempt['mandate_id']));
                 if ($mandate === null || $mandate['status'] !== 'valid' || $mandate['error'] !== null
                     || $mandate['revocation'] !== null || !in_array($mandate['method'], ['creditcard', 'directdebit', 'paypal'], true)) {
-                    $this->subscriptionProgress($attempt, 'The saved recurring mandate is unsupported, unavailable, invalid or revoked.');
+                    $this->attempts->blockSubscriptionRecovery($attempt['id'], 'mandate_invalid');
 
                     return;
                 }
@@ -1026,26 +1073,36 @@ final class PaymentService
                 };
                 [$currentGateway, $mode, $currentKey] = $this->gateway((int) $gateway->getId());
                 if ($mode !== 'test' || !hash_equals($attempt['credential_fingerprint'], hash_hmac('sha256', $attempt['id'], $currentKey))) {
+                    $this->attempts->blockSubscriptionRecovery($attempt['id'], 'provider_context_conflict');
                     throw new \Payment_Exception('Subscription credential context changed before creation.', [], 409);
                 }
                 if (!$currentGateway->isAllowRecurrent()) {
-                    $this->subscriptionProgress($attempt, 'Gateway subscription enrollment was disabled during provisioning.');
+                    $this->attempts->blockSubscriptionRecovery($attempt['id'], 'gateway_disabled');
 
                     return;
                 }
                 $this->assertPaymentMode($currentGateway, 'first');
                 $adapter = $this->di['mod_service']('Invoice', 'PayGateway')->getPaymentAdapter($currentGateway, $invoice);
                 $request['webhook'] = $this->trustedHostUrl((string) $adapter->getParam('notify_url'));
-                $context = json_decode($attempt['consent_scope'], true, 512, JSON_THROW_ON_ERROR);
+                $context = json_decode($attempt['consent_scope'] ?? 'null', true, 512, JSON_THROW_ON_ERROR);
                 if (($context['subscription_method_choice'] ?? false) !== true && $mandate['method'] !== 'creditcard') {
-                    $this->subscriptionProgress($attempt, 'Historical consent only authorizes card subscriptions.');
+                    $this->attempts->blockSubscriptionRecovery($attempt['id'], 'consent_conflict');
 
                     return;
                 }
                 $request['method'] = $mandate['method'];
                 $request['mandate'] = $attempt['mandate_id'];
+                $this->attempts->update($attempt['id'], ['subscription_failure' => null]);
                 (new SubscriptionCreation($this->di, $this->attempts))->register($attempt, $currentGateway, $order, $mapping, $client, $request, $recheck);
             });
+        } catch (\Payment_Exception $error) {
+            if (($newEnrollment ?? false) && $error->getCode() === 409 && !$error instanceof Support\ProviderUnavailableException) {
+                $saved = $this->attempts->find($id);
+                if ($saved['subscription_request'] === null && $saved['error'] !== 'subscription_recovery_blocked') {
+                    $this->attempts->blockSubscriptionRecovery($id, 'integrity_check_failed');
+                }
+            }
+            throw $error;
         } finally {
             \FOSSBilling\Core\Doctrine\NamedLock::release($db, $lock);
         }

@@ -104,12 +104,15 @@ final class SubscriptionCreation
         } catch (\Mollie\Api\Exceptions\ApiException $error) {
             $code = $error->getStatusCode();
             if ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
-                $this->attempts->update($id, ['subscription_retry_at' => Timestamps::retryAt(1, $error->retryAfterSeconds ?? 0)]);
+                $this->attempts->extendSubscriptionRetry($id, $error->retryAfterSeconds ?? 0);
             }
             $body = $error->getResponse()->json();
-            $rejected = $operation === 'POST' && in_array($code, [401, 403, 404, 415, 422], true);
+            $classification = Support\CallbackFailure::providerReason($error);
+            $rejected = $operation === 'POST' && $classification === 'provider_rejected';
             if ($rejected) {
-                $this->attempts->update($id, ['error' => 'subscription_rejected']);
+                $this->attempts->update($id, ['error' => 'subscription_rejected', 'subscription_failure' => $classification]);
+            } elseif (!Support\CallbackFailure::transient($classification)) {
+                $this->attempts->blockSubscriptionRecovery($id, $classification);
             }
             $field = $body->field ?? null;
             $detail = strtolower((string) ($body->detail ?? ''));
@@ -153,11 +156,11 @@ final class SubscriptionCreation
 
     public function recover(array $attempt, PayGateway $gateway, MollieApiClient $client): void
     {
-        $request = json_decode($attempt['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
         try {
+            $request = json_decode($attempt['subscription_request'], true, 512, JSON_THROW_ON_ERROR);
             $sid = $attempt['subscription_id'] ?? $this->recoverId($client, $request);
             if ($sid === null) {
-                throw new \UnexpectedValueException();
+                throw new Support\ProviderUnavailableException('Mollie has not returned a matching subscription for the saved request.', [], 503);
             }
             $remote = $this->read($client, $request, $sid);
             $this->attempts->update($attempt['id'], ['subscription_id' => $sid]);
@@ -170,7 +173,7 @@ final class SubscriptionCreation
             }
             $status = $this->nativeStatus($remote);
             $endedAtProvider = $status === 'canceled';
-            if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled' || in_array($attempt['error'], ['subscription_cancellation_pending', 'subscription_cancel_expired'], true))) {
+            if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled' || in_array($attempt['error'], ['subscription_cancellation_pending', 'subscription_cancel_expired', 'subscription_cancel_blocked'], true))) {
                 $this->cancelRemote($client, $request, $sid);
                 $status = 'canceled';
             }
@@ -189,16 +192,33 @@ final class SubscriptionCreation
                 return;
             }
             $this->assertIdentity($remote, $request);
-        } catch (\Mollie\Api\Exceptions\TooManyRequestsException $error) {
-            throw Support\ProviderUnavailableException::forProvider('Mollie rate limited subscription recovery.', $error);
-        } catch (\Throwable) {
-            throw new \Payment_Exception('Mollie subscription recovery requires review of the saved request and provider schedule.', [], 409);
+        } catch (Support\ProviderUnavailableException $error) {
+            throw $error;
+        } catch (\Throwable $error) {
+            $this->recoveryFailure($attempt['id'], $error);
         }
         $owner = $this->di['em']->find(Client::class, (int) $attempt['client_id']);
         if (!$owner instanceof Client || $owner->getCurrency() !== $request['currency']) {
+            $this->attempts->blockSubscriptionRecovery($attempt['id'], 'integrity_check_failed');
             throw new \Payment_Exception('Subscription owner or currency changed.', [], 409);
         }
         $this->createNative($service, $owner, $gateway, $attempt, $request, $sid, $status);
+    }
+
+    public function recoveryFailure(string $id, \Throwable $error): never
+    {
+        if ($error instanceof Support\ProviderUnavailableException) {
+            throw $error;
+        }
+        $reason = Support\CallbackFailure::providerReason($error);
+        if (Support\CallbackFailure::transient($reason) || $error instanceof \Doctrine\DBAL\Exception\RetryableException) {
+            if ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
+                $this->attempts->extendSubscriptionRetry($id, $error->retryAfterSeconds ?? 0);
+            }
+            throw Support\ProviderUnavailableException::forProvider('Mollie subscription recovery is temporarily unavailable.', $error);
+        }
+        $this->attempts->blockSubscriptionRecovery($id, $reason);
+        throw new \Payment_Exception('Mollie subscription recovery requires review of the saved request and provider schedule.', [], 409);
     }
 
     public function confirmTermination(array $attempt, \Box\Mod\Invoice\Entity\Subscription $native, bool $notify, ?Payment $failure = null): void
@@ -216,6 +236,7 @@ final class SubscriptionCreation
         if ($attempt['subscription_terminated_at'] === null) {
             $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now(), 'error' => null]);
         }
+        RecoveryService::resolve($this->attempts->connection, 'payment', $attempt['id'], 'cancellation', 'subscription_status', 'provisioning');
     }
 
     private function orderEnded(int $orderId): bool
@@ -242,13 +263,17 @@ final class SubscriptionCreation
 
     private function cancelRemote(MollieApiClient $client, array $request, string $sid): void
     {
+        $failure = null;
         try {
             $client->send(new CancelSubscriptionRequest($request['customer'], $sid));
-        } catch (\Throwable) {
+        } catch (\Mollie\Api\Exceptions\TooManyRequestsException $error) {
+            throw $error;
+        } catch (\Throwable $error) {
             // A failed response can follow a successful DELETE. The GET decides the outcome.
+            $failure = $error;
         }
         if ($this->nativeStatus($this->read($client, $request, $sid)) !== 'canceled') {
-            throw new \UnexpectedValueException();
+            throw $failure ?? new Support\ProviderUnavailableException('Mollie has not confirmed subscription cancellation.', [], 503);
         }
     }
 
@@ -289,6 +314,7 @@ final class SubscriptionCreation
             $this->di['logger']->warning('MolliePayments native registration failed for order {order_id}, invoice {invoice_id}, attempt {attempt_id}. Recover the saved provider subscription.', ['order_id' => $attempt['subscription_order_id'] ?? $request['metadata']['order_id'] ?? null, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
             throw new \Payment_Exception('Native registration could not finish. Recover the saved Mollie subscription.', [], 409);
         }
+        RecoveryService::resolve($this->attempts->connection, 'payment', $attempt['id'], 'provisioning');
         $this->di['logger']->info('MolliePayments native subscription registered for order {order_id}, invoice {invoice_id}, attempt {attempt_id}.', ['order_id' => $attempt['subscription_order_id'] ?? $request['metadata']['order_id'] ?? null, 'invoice_id' => $attempt['invoice_id'], 'attempt_id' => $attempt['id']]);
     }
 

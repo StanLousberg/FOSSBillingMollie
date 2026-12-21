@@ -666,3 +666,9 @@ Monitor successful cron runs and worker runs from outside the application. Check
 - Simulate provider timeouts, an ambiguous creation and a verified payment with a blocked invoice. Confirm the original IDs are visible and resolving the native conflict allows reconciliation without a new charge.
 - Run cron repeatedly with due and future records. Confirm healthy subscriptions and blocked records make no recovery calls, and eligible records for other customers continue after a failure.
 - Interrupt a worker after it schedules a retry. Confirm another run picks the record up when due and sends one eventual staff notice after restoring the email queue.
+
+### Recovery incidents in 0.3.3
+
+Each unresolved problem has its own recovery entry, including each blocked native renewal receipt. Staff notices use an incident fingerprint that persists across email retries and closes when recovery observes resolution. A later escalation can queue a new notice for the same problem type. The upgrade extends the existing discrepancy deduplication table with nullable incident fields. It refreshes the previous unedited recovery template and preserves administrator edits and enabled state.
+
+An explicitly authorized, settled Test enrollment is visible before a subscription request exists. Pending native activation or mandate verification can resume through their normal paths. Missing records, an elapsed collection date, disabled enrollment, or mismatched authorization or credentials require staff review. The saved-subscription CLI still requires a frozen request. Staff should correct the prerequisite and review the original authorization before resuming enrollment.

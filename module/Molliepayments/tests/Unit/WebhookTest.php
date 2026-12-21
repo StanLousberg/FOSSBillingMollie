@@ -98,7 +98,7 @@ test('provider unavailable during a webhook never changes accounting', function 
     $ctx = molliePaymentContext();
     $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = Mollie\Api\Fake\MockResponse::error(503, 'Private provider failure', $ctx->key);
-    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class, 'unavailable')
+    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class, 'unavailable')
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0)
         ->and($ctx->invoice->getStatus())->toBe(Invoice::STATUS_UNPAID);
 });
@@ -230,14 +230,19 @@ test('native processing retries an unsettled payment after a transient first rea
     ]);
     $tx = $ctx->em->find(Transaction::class, $id);
     expect(fn () => $ctx->transactionService->preProcessTransaction($tx))
-        ->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class);
+        ->toThrow(Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class);
     $tx = $ctx->di['em']->find(Transaction::class, $id);
-    expect($tx->getStatus())->toBe(Transaction::STATUS_RECEIVED)
+    $nativeRetry = class_exists(Box\Mod\Invoice\Exception\RetryableCallbackException::class);
+    expect($tx->getStatus())->toBe($nativeRetry ? Transaction::STATUS_RECEIVED : Transaction::STATUS_ERROR)
         ->and(mollieAttempt($ctx)['settled_transaction_id'])->toBeNull()
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0);
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = $original;
     $ctx->status = 'paid';
-    $ctx->transactionService->processReceivedATransactions();
+    if ($nativeRetry) {
+        $ctx->transactionService->processReceivedATransactions();
+    } else {
+        $ctx->transactionService->preProcessTransaction($tx);
+    }
     $tx = $ctx->di['em']->find(Transaction::class, $id);
     expect($tx->getStatus())->toBe(Transaction::STATUS_PROCESSED)
         ->and((int) mollieAttempt($ctx)['settled_transaction_id'])->toBe($id);
@@ -255,7 +260,7 @@ test('callback rate limits apply to subsequent authenticated reads without losin
             return parent::createPsrResponse()->withHeader('Retry-After', '600');
         }
     };
-    $retry = Box\Mod\Invoice\Exception\RetryableCallbackException::class;
+    $retry = Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class;
     expect(fn () => mollieWebhook($ctx))->toThrow($retry, 'temporarily unavailable');
     $ctx->responses[Mollie\Api\Http\Requests\GetPaymentRequest::class] = $original;
     $ctx->status = 'paid';

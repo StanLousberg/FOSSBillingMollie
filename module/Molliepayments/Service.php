@@ -44,7 +44,13 @@ final class Service implements InjectionAwareInterface
 
         $email = $this->di['mod_service']('Email');
         foreach ([self::CHARGEBACK_TEMPLATE, 'mod_molliepayments_recovery'] as $template) {
-            if ($email->getTemplateRepository()->findOneByActionCode($template) === null) {
+            $saved = $email->getTemplateRepository()->findOneByActionCode($template);
+            if ($saved === null || ($template === 'mod_molliepayments_recovery' && !$saved->isOverridden()
+                && trim($saved->getSubject() ?? '') === "{{ 'MolliePayments recovery needs attention'|trans }}"
+                && trim($saved->getContent() ?? '') === <<<'TWIG'
+                    <p>{{ 'A MolliePayments operation needs staff review. Open the recovery record for the saved references and reconciliation instructions.'|trans }}</p>
+                    <p><a href="{{ recovery_url }}">{{ 'Review recovery record'|trans }}</a></p>
+                    TWIG)) {
                 $email->resetTemplateByCode($template);
             }
         }

@@ -1,6 +1,16 @@
-{% block subject %}{{ 'MolliePayments recovery needs attention'|trans }}{% endblock %}
+{% block subject %}{{ 'MolliePayments recovery'|trans }} · {{ recovery.problem_title|trans }}{% endblock %}
 
 {% block content %}
-<p>{{ 'A MolliePayments operation needs staff review. Open the recovery record for the saved references and reconciliation instructions.'|trans }}</p>
+<p>{{ recovery.reason_text|trans }}</p>
+<ul>
+    <li>{{ 'Record'|trans }} {{ recovery.id }} ({{ recovery.environment }})</li>
+    {% if recovery.invoice_id %}<li>{{ 'Invoice'|trans }} #{{ recovery.invoice_id }}</li>{% endif %}
+    {% if recovery.transaction_id %}<li>{{ 'Native transaction'|trans }} #{{ recovery.transaction_id }}</li>{% endif %}
+    {% if recovery.renewal_payment_id or recovery.payment_id %}<li>{{ 'Mollie payment'|trans }} {{ recovery.renewal_payment_id ?? recovery.payment_id }}</li>{% endif %}
+    {% if recovery.subscription_id %}<li>{{ 'Mollie subscription'|trans }} {{ recovery.subscription_id }}</li>{% endif %}
+    {% if recovery.customer_id %}<li>{{ 'Mollie customer'|trans }} {{ recovery.customer_id }}</li>{% endif %}
+    {% if recovery.mandate_id %}<li>{{ 'Mollie mandate'|trans }} {{ recovery.mandate_id }}</li>{% endif %}
+</ul>
+<p>{{ recovery.next_action|trans }}</p>
 <p><a href="{{ recovery_url }}">{{ 'Review recovery record'|trans }}</a></p>
 {% endblock %}

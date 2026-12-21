@@ -24,8 +24,8 @@ beforeEach(function (): void {
 function mollieMariaContext(bool $initialize = true, ?int $invoiceId = null): object
 {
     $parameters = (new DsnParser(['mysql' => 'pdo_mysql']))->parse((string) getenv('MOLLIEPAYMENTS_MYSQL_URL'));
-    if (($parameters['dbname'] ?? '') !== 'molliepayments_test' || ($parameters['driver'] ?? '') !== 'pdo_mysql') {
-        throw new RuntimeException('Refusing to reset any database except the disposable molliepayments_test database.');
+    if (!preg_match('/^molliepayments_test(?:_[a-z0-9_]+)?$/D', $parameters['dbname'] ?? '') || ($parameters['driver'] ?? '') !== 'pdo_mysql') {
+        throw new RuntimeException('Refusing to reset a database outside the disposable molliepayments_test namespace.');
     }
     $extraEntities = method_exists(Box\Mod\Invoice\Service::class, 'recordGatewayPayment') ? [
         Box\Mod\Invoice\Entity\Tax::class,
@@ -224,7 +224,7 @@ test('MariaDB database deadlock errors roll back settlement and allow a fresh ve
         $ctx->db->executeStatement("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Injected database deadlock'");
     });
     $ctx->status = 'paid';
-    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class, 'database contention')
+    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Molliepayments\Support\CallbackFailure::retry('Fixture retry')::class, 'database contention')
         ->and(mollieBalance($ctx))->toBe(1000);
     $ctx->db->close();
     $retry = mollieMariaContext(false);
@@ -701,6 +701,10 @@ test('MariaDB repeated cron reads add no transactions events or financial mutati
         ->and($ctx->invoice->getStatus())->toBe('paid')
         ->and($ctx->db->fetchAllAssociative("SELECT * FROM {$table} ORDER BY id"))->toBe($transactions)
         ->and($ctx->db->fetchAllAssociative('SELECT * FROM client_balance ORDER BY id'))->toBe($ledger);
+
+    $recovery = new Box\Mod\Molliepayments\RecoveryService($ctx->db);
+    expect($recovery->detail('payment', $row['id'], 'mandate'))->toHaveKey('reason', 'mandate_review');
+    $recovery->notify(new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di), new Psr\Log\NullLogger());
 });
 
 require_once dirname(__DIR__) . '/MultiOrderContext.php';

@@ -1295,13 +1295,83 @@ test('recovery staff notices retry a failed native email queue and deduplicate s
     $ctx->services['staff']->shouldReceive('hasPermission')->with(Mockery::type(Box\Mod\Staff\Entity\Admin::class), 'molliepayments', 'view_recovery')->andReturn(true);
     $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di);
     $id = str_repeat('a', 32);
+    $record = ['record_type' => 'payment', 'id' => $id, 'problem' => 'settlement', 'transaction_id' => null,
+        'reason_text' => 'Verified payment needs native reconciliation.', 'next_action' => 'Reconcile the original payment.',
+        'invoice_id' => 42, 'payment_id' => 'tr_disposable', 'environment' => 'test', 'renewal_payment_id' => null,
+        'subscription_id' => null, 'customer_id' => null, 'mandate_id' => null];
     $unavailable = Mockery::mock(EmailService::class);
     $unavailable->shouldReceive('sendTemplate')->once()->andThrow(new RuntimeException('fixture queue unavailable'));
     $ctx->services['email'] = $unavailable;
-    expect(fn () => $notice->recovery('payment', $id, 'settlement'))->toThrow(RuntimeException::class)
+    expect(fn () => $notice->recovery($record, 'incident-1'))->toThrow(RuntimeException::class)
         ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(0);
     $ctx->services['email'] = $email;
-    $notice->recovery('payment', $id, 'settlement');
-    $notice->recovery('payment', $id, 'settlement');
+    $notice->recovery($record, 'incident-1');
+    $notice->recovery($record, 'incident-1');
     expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(2);
+});
+
+test('scheduled cancellation escalates once and a later same-type incident can notify again', function (): void {
+    $ctx = mollieNativeSubscriptionContext();
+    $email = mollieSubscriptionNoticeMail($ctx);
+    $ctx->services['staff']->shouldReceive('hasPermission')->with(Mockery::type(Box\Mod\Staff\Entity\Admin::class), 'molliepayments', 'view_recovery')->andReturn(true);
+    $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
+    $id = mollieAttempt($ctx)['id'];
+    $old = Box\Mod\Molliepayments\Support\Timestamps::now(-360);
+    $ctx->db->update('molliepayments_attempt', ['updated_at' => $old, 'error' => 'subscription_cancellation_pending'], ['id' => $id]);
+    $service = new Box\Mod\Molliepayments\RecoveryService($ctx->db);
+    $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di);
+    $run = fn () => $service->notify($notice, new Psr\Log\NullLogger());
+    $queue = $ctx->em->getRepository(QueuedEmail::class);
+    $run();
+    expect($queue->count([]))->toBe(0);
+    $ctx->db->update('molliepayments_attempt', ['error' => 'subscription_cancel_expired'], ['id' => $id]);
+    $failure = Mockery::mock(EmailService::class);
+    $failure->shouldReceive('sendTemplate')->once()->andThrow(new RuntimeException('fixture queue unavailable'));
+    $ctx->services['email'] = $failure;
+    $run();
+    expect($queue->count([]))->toBe(0);
+    $ctx->services['email'] = $email;
+    $ctx->db->executeStatement('UPDATE molliepayments_subscription_discrepancy SET recovery_retry_at = ? WHERE recovery_incident IS NOT NULL', [$old]);
+    $run();
+    $run();
+    expect($queue->count([]))->toBe(2)
+        ->and($queue->findOneBy([])->getContent())->toContain('automatic recovery window has expired', 'retry cancellation', $id);
+    $ctx->db->update('molliepayments_attempt', ['error' => 'subscription_cancellation_pending'], ['id' => $id]);
+    $run();
+    $ctx->db->update('molliepayments_attempt', ['error' => 'subscription_cancel_expired'], ['id' => $id]);
+    $run();
+    expect($queue->count([]))->toBe(2);
+
+    $ctx->db->update('molliepayments_attempt', ['error' => null], ['id' => $id]);
+    $run();
+    $ctx->db->update('molliepayments_attempt', ['error' => 'subscription_cancel_expired'], ['id' => $id]);
+    $run();
+    expect($queue->count([]))->toBe(4);
+
+    $ctx->db->update('molliepayments_attempt', ['error' => null], ['id' => $id]);
+    Box\Mod\Molliepayments\RecoveryService::resolve($ctx->db, 'payment', $id, 'cancellation');
+    $ctx->db->update('molliepayments_attempt', ['error' => 'subscription_cancel_expired'], ['id' => $id]);
+    $run();
+    expect($queue->count([]))->toBe(6);
+});
+
+test('recovery template upgrade replaces the previous default and preserves a staff override', function (): void {
+    $ctx = mollieNativeSubscriptionContext();
+    $email = mollieSubscriptionNoticeMail($ctx);
+    $code = 'mod_molliepayments_recovery';
+    $email->resetTemplateByCode($code);
+    $saved = $email->getTemplateRepository()->findOneByActionCode($code);
+    $saved->setSubject("{{ 'MolliePayments recovery needs attention'|trans }}")
+        ->setContent(<<<'TWIG'
+            <p>{{ 'A MolliePayments operation needs staff review. Open the recovery record for the saved references and reconciliation instructions.'|trans }}</p>
+            <p><a href="{{ recovery_url }}">{{ 'Review recovery record'|trans }}</a></p>
+            TWIG)
+        ->setEnabled(false);
+    $ctx->em->flush();
+    $ctx->services['molliepayments']->update();
+    expect($saved->getSubject())->toContain('recovery.problem_title')->and($saved->isEnabled())->toBeFalse();
+    $saved->setContent('Staff customization')->setIsOverridden(true);
+    $ctx->em->flush();
+    $ctx->services['molliepayments']->update();
+    expect($saved->getContent())->toBe('Staff customization')->and($saved->isEnabled())->toBeFalse();
 });

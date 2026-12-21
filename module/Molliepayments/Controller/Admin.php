@@ -82,7 +82,9 @@ final class Admin implements InjectionAwareInterface
 
     public function get_recovery_detail(App $app, string $type, string $id): string
     {
-        $row = $this->authorizeRecovery()->detail($type, $id);
+        $recovery = $this->authorizeRecovery();
+        $query = $app->getRequest()->query;
+        $row = $recovery->detail($type, $id, $query->get('problem'), $query->getInt('transaction') ?: null);
         if ($row === null) {
             throw new \FOSSBilling\Core\Exception\InformationException('This recovery record no longer needs attention.', null, 404);
         }

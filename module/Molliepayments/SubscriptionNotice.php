@@ -285,11 +285,27 @@ final class SubscriptionNotice
         }
     }
 
-    public function recovery(string $type, string $id, string $problem): void
+    public function recovery(array $record, string $incident): void
     {
-        $this->queueForInvoiceStaff(hash('sha256', "recovery:$type:$id:$problem"), [
+        $type = $record['record_type'];
+        $id = $record['id'];
+        $record['problem_title'] = match ($record['problem']) {
+            'creation' => 'Payment creation unresolved',
+            'settlement' => 'Verified payment awaiting settlement',
+            'renewal_settlement' => 'Verified renewal payment awaiting reconciliation',
+            'mandate' => 'Mandate verification incomplete',
+            'provisioning' => 'Subscription provisioning incomplete',
+            'subscription_status' => 'Mollie subscription status changed',
+            'cancellation' => 'Subscription cancellation unconfirmed',
+            'cleanup' => 'Customer deletion incomplete',
+            'customer_mapping' => 'Customer mapping requires review',
+        };
+        $this->queueForInvoiceStaff(hash('sha256', "recovery:$incident"), [
             'code' => 'mod_molliepayments_recovery',
-            'recovery_url' => $this->di['url']->adminLink("molliepayments/recovery/$type/$id"),
+            'recovery_url' => $this->di['url']->adminLink("molliepayments/recovery/$type/$id", [
+                'problem' => $record['problem'], 'transaction' => $record['transaction_id'],
+            ]),
+            'recovery' => $record,
         ], recovery: true);
     }
 
