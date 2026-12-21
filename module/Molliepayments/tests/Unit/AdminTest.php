@@ -126,7 +126,7 @@ test('configuration errors are sanitized before the host API logger can see them
     expect($result['success'])->toBeFalse()->and(json_encode([$result, $di['logger']->calls]))->not->toContain($key, 'Sensitive');
 });
 
-test('native settings render one connection button and no adapter or environment controls', function (): void {
+test('native settings render a connection action only with gateway permission', function (bool $allowed): void {
     $modulePath = dirname(__DIR__, 2);
     $loader = new Twig\Loader\ChainLoader([
         new Twig\Loader\FilesystemLoader($modulePath . '/templates/admin'),
@@ -140,18 +140,28 @@ test('native settings render one connection button and no adapter or environment
         FOSSBilling\Core\Twig\Extension\FOSSBillingExtension::class => static fn () => new FOSSBilling\Core\Twig\Extension\FOSSBillingExtension($di),
         FOSSBilling\Core\Twig\Extension\ApiExtension::class => static fn () => new FOSSBilling\Core\Twig\Extension\ApiExtension($di),
     ]));
-    $di['auth']->shouldReceive('isAdminLoggedIn')->andReturn(false);
+    $di['auth']->shouldReceive('isAdminLoggedIn')->andReturn(true);
+    $identity = admin(['id' => 9]);
+    $di['loggedin_admin'] = $identity;
+    $staff = Mockery::mock(Box\Mod\Staff\Service::class);
+    $staff->shouldReceive('hasPermission')->with($identity, 'invoice', 'manage_gateways')->once()->andReturn($allowed);
+    $staff->shouldReceive('hasPermission')->with($identity, 'molliepayments', 'view_mandates')->andReturn(false);
+    $di['mod_service'] = $di->protect(static fn () => $staff);
     $twig->addGlobal('app_area', 'admin');
     $html = $twig->render('mod_molliepayments_settings.html.twig', [
         'request' => ['ajax' => false],
         'CSRFToken' => 'disposable-csrf-token',
     ]);
-    expect($html)->toContain('Test connection', 'name="CSRFToken"', 'disposable-csrf-token', '/api/admin/molliepayments/connection_test', 'Testing connection')
-        ->not->toContain('name="api_key"', 'name="test_api_key"', 'name="gateway_id"', 'name="environment"', '<select', '<table');
+    if ($allowed) {
+        expect($html)->toContain('Test connection', 'name="CSRFToken"', 'disposable-csrf-token', '/api/admin/molliepayments/connection_test');
+    } else {
+        expect($html)->not->toContain('Test connection', '/api/admin/molliepayments/connection_test');
+    }
+    expect($html)->not->toContain('name="api_key"', 'name="test_api_key"', 'name="gateway_id"', 'name="environment"', '<select', '<table');
     $document = new DOMDocument();
     @$document->loadHTML($html);
-    expect($document->getElementsByTagName('button')->length)->toBe(1);
-});
+    expect($document->getElementsByTagName('button')->length)->toBe($allowed ? 1 : 0);
+})->with([true, false]);
 
 test('FOSSBilling discovers native settings and mandate administration', function (): void {
     $di = Tests\Helpers\container();

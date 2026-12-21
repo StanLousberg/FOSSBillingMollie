@@ -23,6 +23,7 @@ use Mollie\Api\Exceptions\NetworkRequestException;
 use Mollie\Api\Exceptions\RequestException;
 use Mollie\Api\Http\Data\Money;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
+use Mollie\Api\Http\Requests\GetPaginatedPaymentChargebacksRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
 use Mollie\Api\MollieApiClient;
 use Mollie\Api\Resources\Payment;
@@ -1334,7 +1335,13 @@ final class PaymentService
     {
         try {
             $chargebacks = [];
-            foreach ($this->client($key)->paymentChargebacks->iteratorFor($payment) as $chargeback) {
+            $client = $this->client($key);
+            $pages = Support\ProviderPages::items(
+                static fn (?string $from) => $client->send(new GetPaginatedPaymentChargebacksRequest($payment->id, from: $from)),
+                '/v2/payments/' . $payment->id . '/chargebacks',
+                'chb_',
+            );
+            foreach ($pages as $chargeback) {
                 $amount = Amount::minor($chargeback->amount->value);
                 if ($chargeback->resource !== 'chargeback' || $chargeback->paymentId !== $payment->id
                     || !preg_match('/^chb_[A-Za-z0-9]{1,120}$/D', $chargeback->id)

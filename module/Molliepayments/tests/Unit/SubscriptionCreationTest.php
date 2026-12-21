@@ -253,8 +253,26 @@ test('a lost subscription response permits authenticated recovery without a seco
 
         return;
     }
+    $subscriptions = $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest::class];
+    $ctx->responses[Mollie\Api\Http\Requests\GetPaginatedSubscriptionsRequest::class] = new Mollie\Api\Fake\SequenceMockResponse(
+        static function ($pending) use ($ctx) {
+            $request = $pending->createPsrRequest();
+            $ctx->subscriptionRequests[] = $request;
+
+            return Mollie\Api\Fake\MockResponse::ok([
+                'count' => 0, '_embedded' => ['subscriptions' => []],
+                '_links' => ['next' => ['href' => (string) $request->getUri()->withQuery('from=sub_disposable')]],
+            ]);
+        },
+        static function ($pending) use ($subscriptions) {
+            parse_str($pending->createPsrRequest()->getUri()->getQuery(), $query);
+            expect($query['from'])->toBe('sub_disposable');
+
+            return $subscriptions($pending);
+        },
+    );
     mollieProvisionSubscription($ctx);
-    expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET', 'GET'])
+    expect(array_map(fn ($request) => $request->getMethod(), $ctx->subscriptionRequests))->toBe(['POST', 'GET', 'GET', 'GET'])
         ->and(mollieAttempt($ctx)['subscription_id'])->toBe('sub_disposable')
         ->and($ctx->em->getRepository(Subscription::class)->count([]))->toBe(1);
 })->with([true, false]);

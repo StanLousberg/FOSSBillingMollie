@@ -1,4 +1,40 @@
-# Lean-adapter validation — 2026-11-05
+# Issue #14 release-readiness review — 2026-12-21
+
+Reviewed branch `14-improve-administration-security-and-integration-coverage` from `02039c8`. The external DDEV host used PHP 8.3.30, MariaDB 11.8 and the locked Mollie PHP SDK v4.0.0. Existing Core changes and development records were preserved.
+
+| Evidence | Result |
+| --- | --- |
+| **LIVE VERIFIED** | Prior Test-mode evidence covers one-time checkout via the public callback, first-payment enrollment and native schedule registration, and targeted provider cancellation. See Issue #10 and the PR #24 closeout below. No new Mollie requests were needed for this review. |
+| **AUTOMATED VERIFIED** | Authenticated Chromium on local DDEV through its configured tunnel, at 1360 × 900 and 390 × 900. Reviewed MolliePayments settings, native gateway list and edit form, customer and mandate overview and details, native subscription list and details, native transaction list and details, and payment recovery. Both native credential fields were blank on render, and selected pages had no horizontal page overflow. The settings link opened the mandate overview. Native Process Again links were present for eligible rows. The installed email template list had no chargeback entry, so notice contents and deduplication were verified in the existing native email queue fixtures. |
+| **AUTOMATED VERIFIED** | Isolated SQLite now exercises fresh installation through Core activation, deactivation, reactivation and a repeat update. Existing SQLite and MariaDB upgrade fixtures cover additive migrations and preservation of payment, customer, mandate and financial history. The supported upgrade procedure is the [module CLI migration](INSTALLATION.md#activate-and-upgrade). Epoch-based development tables remain outside that migration contract. |
+| **SOURCE VERIFIED** | Installed preview `e2a9dbc91d9ab0f322a47b869a58fccada0ff0c3` matched upstream `main` when checked. The CI pin remains preview `7bc90195a535a03d33b4d0db91f41ba6989dee8a` with capability-dependent coverage documented under Issue #10. Core supplies encrypted gateway secrets with blank-save and masking semantics, Doctrine schema sync and financial locks, transaction claims, deferred payment events and file-backed template registration. Native `supports_subscriptions` advertises the host checkout option and exposes **Allow subscriptions** in gateway settings. The Test preview requires native renewal invoice, receipt and cancellation support as well as saved-gateway enrollment gates. |
+| **DEFERRED** | Current review exercised browser navigation and read-only views. Provider mutations, a real chargeback or reversal, and the outstanding PR #24 acceptance cases retain their previous evidence status. |
+| **UNSUPPORTED** | Published FOSSBilling 0.8.9 lacks the required Doctrine invoice, transaction and schema contracts. Adapter-initiated refunds and production recurring collection remain disabled. Test preview enrollment requires explicit consent, one eligible native order, a matching renewal price and a verified supported mandate. See [payment modes and subscription scope](SUBSCRIPTIONS_CREATION.md). |
+| **BLOCKED UPSTREAM** | Chargeback accounting remains manual. The callback and explicit reconciliation paths issue review notices. Issued renewal drafts and historical unallocated or ambiguous receipts retain the existing limits. See the [Core proposals](FOSSBILLING_CORE_PROPOSALS.md). |
+| **FAILED** | The direct DDEV hostname routed signed-in staff navigation to the configured public tunnel. The authenticated run succeeded on the canonical tunnel URL. |
+
+### Findings
+
+- **P1** Chargeback review and ambiguous subscription creation recovery used the SDK automatic iterator, which accepts full continuation URLs for authenticated requests. Both paths now rebuild typed requests for the original resource and accept only validated, non-repeating cursors. Regression coverage exercises a valid second page, rejected continuations, a repeated cursor and preservation of receipt and notice state. Pagination stops after 20 pages and sends the case to existing reconciliation if more pages are advertised.
+- **P2** Module settings showed a connection action to staff whose role lacked `invoice.manage_gateways`. The UI now respects the same native permission already enforced by the endpoint. The settings description uses the native translation filter.
+- Reviewed native key encryption, masking and blank saves, credential rotation and environment binding, staff permissions and CSRF, invoice ownership and consent, authenticated payment associations and amount checks, and native claims and settlement guards. The existing suites exercise the corresponding negative and recovery paths. No P0 finding was identified.
+
+### Checks and remaining release work
+
+The [DDEV unit and MariaDB commands below](#automated-execution) passed with **897 tests / 9,400 assertions** and **53 tests / 736 assertions**, respectively. The native `ServicePayGatewayTest`, `GatewayReceiptTest`, `GatewayReceiptReconciliationTest` and `ServiceSubscriptionTest` run had **190 passes / 1,027 assertions** and one PostgreSQL skip. Composer strict validation and platform requirements, syntax and PHP-CS-Fixer across 84 files, and `git diff --check` passed. The first new paginated recovery test exposed the SDK fake's one-shot response behavior. A response sequence now exercises both pages and the final subscription read.
+
+Application logs contained invalid-CSRF responses during the direct-host login attempts, an extension-directory 404 for this local module, and earlier invoice-issuance session warnings. The PHP log retained an older duplicate `emitResponse()` fatal. The unit output still includes warnings from incomplete SDK error fixtures. The inspected cron and nginx error logs and recent MariaDB service output showed no new migration or settlement errors. Existing logs were retained.
+
+Production readiness still requires the deferred real Test renewal, reconciliation and notification-delivery cases in the PR #24 closeout, plus payment-method notice review before any Live collection. Refund and chargeback accounting require the upstream contracts above.
+
+### Finalization
+
+- Customer and payment retrieval use direct typed requests. The connection check and scoped mandate lookup each fetch one page. Mandate administration rebuilds a typed request from a validated cursor, as do the subscription and chargeback paths fixed above. No other authenticated SDK continuation call was found.
+- Installed module version `0.3.1` had no native chargeback email template row. Core’s list reads registered templates, and its normal send path can create a template lazily. Activation and the supported CLI upgrade now use Core’s file-backed template registration for the missing chargeback template and preserve existing staff overrides and enabled state.
+- The historical `emitResponse()` fatal names FOSSBilling’s `src/load.php:23` as both declarations. This records a repeated host bootstrap. The log does not identify the original caller, and the adapter does not declare that function.
+- Focused finalization checks passed on the same DDEV host: 19 SQLite tests with 294 assertions, four isolated MariaDB migration tests with 49 assertions, PHP-CS-Fixer across 84 files and Git whitespace checks. The complete suites and Mollie Test checkout campaign were not repeated.
+
+## Lean-adapter validation — 2026-11-05
 
 This is development evidence, not production certification. No Live requests, credential updates, database resets or FOSSBilling core changes were made.
 

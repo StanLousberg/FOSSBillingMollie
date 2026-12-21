@@ -9,15 +9,17 @@
     </div>
     <div class="card-body">
         {% if has_permission('molliepayments', 'view_mandates') and has_permission('client', 'view') %}
-        <p>Review verified mandates and customer authorizations.</p>
+        <p>{{ 'Review verified mandates and customer authorizations.'|trans }}</p>
         <p><a class="btn btn-primary" href="{{ 'molliepayments/mandates'|url }}"><svg class="icon" aria-hidden="true"><use href="#credit-card"/></svg>{{ 'Manage customers & mandates'|trans }}</a></p>
         {% endif %}
+        {% if has_permission('invoice', 'manage_gateways') %}
         <p>{{ 'Tests the saved API key for the MolliePayments adapter. Its saved Test mode setting determines whether the Test or Live key is used.'|trans }}</p>
         <form id="mollie-connection-test" action="{{ 'molliepayments/connection_test'|api_url }}" method="post">
             <input type="hidden" name="CSRFToken" value="{{ CSRFToken }}">
             <button class="btn btn-primary" type="submit">{{ 'Test connection'|trans }}</button>
             <p class="mt-2 mb-0" role="status" aria-live="polite" data-connection-result></p>
         </form>
+        {% endif %}
     </div>
 </div>
 {% endblock %}
@@ -27,6 +29,7 @@
 <script>
 (() => {
     const form = document.getElementById('mollie-connection-test');
+    if (!form) return;
     form.addEventListener('submit', async (event) => {
         event.preventDefault();
         if (form.dataset.busy === 'true') return;

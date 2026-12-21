@@ -185,14 +185,74 @@ test('gateway and environment switches cannot replay an existing attempt', funct
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe(0);
 })->with([true, false]);
 
-test('module schema lifecycle creates only its own table and retains audit data on repeat', function (): void {
-    $ctx = molliePaymentContext();
-    $before = $ctx->db->createSchemaManager()->listTableNames();
+test('native extension activation installs the module schema and reactivation preserves records', function (): void {
+    $ctx = molliePaymentContext(extraEntities: [Box\Mod\Extension\Entity\Extension::class]);
+    $schema = $ctx->db->createSchemaManager();
+    $allTables = $schema->listTableNames();
+    // Reproduce a fresh install in the disposable SQLite fixture.
+    foreach ($allTables as $table) {
+        if (str_starts_with($table, 'molliepayments_')) {
+            $schema->dropTable($table);
+        }
+    }
+    $ctx->di['mod'] = $ctx->di->protect(static function (string $name) use ($ctx): FOSSBilling\Core\Module {
+        $module = new FOSSBilling\Core\Module($name);
+        $module->setDi($ctx->di);
+
+        return $module;
+    });
+    $staff = Mockery::mock(Box\Mod\Staff\Service::class);
+    $staff->shouldReceive('checkPermissionsAndThrowException')->with('extension', 'manage_extensions')->times(5);
+    $ctx->services['staff'] = $staff;
+    $extensions = new Box\Mod\Extension\Service();
+    $extensions->setDi($ctx->di);
+    $newRegistration = static function () use ($ctx): Box\Mod\Extension\Entity\Extension {
+        $extension = (new Box\Mod\Extension\Entity\Extension())->setName('molliepayments')->setType('module');
+        $ctx->em->persist($extension);
+        $ctx->em->flush();
+
+        return $extension;
+    };
+
+    // The test dispatcher implements Symfony events, without host listener discovery.
+    unset($ctx->di['event_dispatcher']);
+    $registration = $newRegistration();
+    expect($extensions->activate($registration))->toMatchArray(['redirect' => true, 'has_settings' => true])
+        ->and($schema->listTableNames())->toBe($allTables);
+    $templates = $ctx->services['email']->getTemplateRepository();
+    $template = $templates->findOneByActionCode('mod_molliepayments_chargeback');
+    expect($template)->not->toBeNull()
+        ->and($template->isCustom())->toBeFalse()
+        ->and($template->isEnabled())->toBeTrue();
+    $template->setSubject('Staff chargeback policy')->setIsOverridden(true)->setEnabled(false);
+    $ctx->em->flush();
     $ctx->payments->checkout($ctx->invoice->getId(), $ctx->gateway->getId());
-    expect($ctx->services['molliepayments']->install())->toBeTrue()
+    $before = mollieAttempt($ctx);
+
+    expect($extensions->deactivate($registration))->toBeTrue()
+        ->and($extensions->isExtensionActive('module', 'molliepayments'))->toBeFalse()
+        ->and(mollieAttempt($ctx))->toBe($before);
+    $extensions->activate($newRegistration());
+    expect($extensions->isExtensionActive('module', 'molliepayments'))->toBeTrue()
         ->and($ctx->services['molliepayments']->update())->toBeTrue()
-        ->and($ctx->db->createSchemaManager()->listTableNames())->toBe($before)
-        ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_attempt'))->toBe(1);
+        ->and($schema->listTableNames())->toBe($allTables)
+        ->and(mollieAttempt($ctx))->toBe($before)
+        ->and($template->isEnabled())->toBeFalse()
+        ->and($template->getSubject())->toBe('Staff chargeback policy')
+        ->and($templates->count(['actionCode' => 'mod_molliepayments_chargeback']))->toBe(1);
+});
+
+test('upgrading an existing module registers the missing built-in chargeback template', function (): void {
+    $ctx = molliePaymentContext();
+    $email = $ctx->services['email'];
+    $code = 'mod_molliepayments_chargeback';
+    expect($email->getTemplateRepository()->findOneByActionCode($code))->toBeNull();
+    $ctx->services['molliepayments']->update();
+    $template = $email->getTemplateRepository()->findOneByActionCode($code);
+    expect($template)->not->toBeNull()
+        ->and($template->isEnabled())->toBeTrue()
+        ->and($template->isCustom())->toBeFalse()
+        ->and($template->getContent())->toContain('Reconcile it manually');
 });
 
 test('reentrant checkout during provider creation cannot reserve or send another payment', function (): void {

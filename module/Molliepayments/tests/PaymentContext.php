@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Box\Mod\Client\Entity\Client;
 use Box\Mod\Client\Entity\ClientBalance;
 use Box\Mod\Currency\Entity\Currency;
+use Box\Mod\Email\Entity\EmailTemplate;
 use Box\Mod\Invoice\Entity\Invoice;
 use Box\Mod\Invoice\Entity\InvoiceEvent;
 use Box\Mod\Invoice\Entity\InvoiceItem;
@@ -45,7 +46,7 @@ function molliePaymentContext(string $environment = 'test', ?string $databasePat
     }
     $ctx->em = new EntityManager(DriverManager::getConnection($parameters, $dbConfig), $config);
     $ctx->db = $ctx->em->getConnection();
-    $classes = [Client::class, ClientBalance::class, Currency::class, Invoice::class, InvoiceItem::class,
+    $classes = [Client::class, ClientBalance::class, Currency::class, EmailTemplate::class, Invoice::class, InvoiceItem::class,
         InvoiceEvent::class, PayGateway::class, Transaction::class, Box\Mod\Invoice\Entity\Subscription::class, MolliePaymentAttempt::class, Box\Mod\Molliepayments\Entity\SubscriptionDiscrepancy::class, Box\Mod\Molliepayments\Entity\MollieCustomer::class, Box\Mod\Molliepayments\Entity\MollieMandate::class, Box\Mod\Molliepayments\Entity\MollieMandateSystemAudit::class, Box\Mod\Molliepayments\Entity\MollieMandateAudit::class, Box\Mod\Order\Entity\Order::class, Box\Mod\Order\Entity\OrderMeta::class];
     if ($ctx->db->getDatabasePlatform() instanceof Doctrine\DBAL\Platforms\SQLitePlatform) {
         $ctx->db->executeStatement('PRAGMA busy_timeout = 5000');
@@ -159,6 +160,8 @@ function molliePaymentContext(string $environment = 'test', ?string $databasePat
         'client' => $ctx->clientService, 'client/balance' => $ctx->balanceService, 'currency' => $currency, 'product' => $product,
         'order' => Mockery::mock(Box\Mod\Order\Service::class), 'system' => $system,
         'invoice/subscription' => Mockery::mock(Box\Mod\Invoice\ServiceSubscription::class)];
+    $ctx->services['email'] = new Box\Mod\Email\Service();
+    $ctx->services['email']->setDi($ctx->di);
     if (class_exists(Box\Mod\Invoice\ServiceGatewayFees::class)) {
         $fees = new Box\Mod\Invoice\ServiceGatewayFees();
         $fees->setDi($ctx->di);
