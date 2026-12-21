@@ -25,6 +25,8 @@ final class Admin implements InjectionAwareInterface
     public function register(App &$app): void
     {
         $app->get('/molliepayments', 'get_settings', [], static::class);
+        $app->get('/molliepayments/recovery', 'get_recovery', [], static::class);
+        $app->get('/molliepayments/recovery/:type/:id', 'get_recovery_detail', ['type' => 'payment|customer', 'id' => '[a-f0-9]{32}'], static::class);
         $app->get('/molliepayments/mandates', 'get_index', [], static::class);
         $app->get('/molliepayments/customers/:mapping', 'get_customer', ['mapping' => '[a-f0-9]{32}'], static::class);
         $app->get('/molliepayments/mandates/:mapping/:mandate', 'get_detail', ['mapping' => '[a-f0-9]{32}', 'mandate' => 'mdt_[A-Za-z0-9]{1,124}'], static::class);
@@ -33,7 +35,9 @@ final class Admin implements InjectionAwareInterface
     public function fetchNavigation(): array
     {
         return ['subpages' => [['location' => 'extensions', 'label' => 'MolliePayments customers and mandates',
-            'uri' => $this->di['url']->adminLink('molliepayments/mandates'), 'index' => 700, 'class' => '']]];
+            'uri' => $this->di['url']->adminLink('molliepayments/mandates'), 'index' => 700, 'class' => ''],
+            ['location' => 'extensions', 'label' => 'MolliePayments recovery',
+                'uri' => $this->di['url']->adminLink('molliepayments/recovery'), 'index' => 701, 'class' => '']]];
     }
 
     public function get_settings(App $app): \Symfony\Component\HttpFoundation\RedirectResponse
@@ -63,6 +67,38 @@ final class Admin implements InjectionAwareInterface
         $this->authorize();
 
         return $app->render('mod_molliepayments_mandate', ['mapping_id' => $mapping, 'mandate_id' => $mandate]);
+    }
+
+    public function get_recovery(App $app): string
+    {
+        $recovery = $this->authorizeRecovery();
+        $page = max(1, min(100000, $app->getRequest()->query->getInt('page', 1)));
+        $rows = $recovery->page($page);
+
+        return $app->render('mod_molliepayments_recovery', [
+            'rows' => array_slice($rows, 0, 25), 'page' => $page, 'has_next' => count($rows) > 25,
+        ]);
+    }
+
+    public function get_recovery_detail(App $app, string $type, string $id): string
+    {
+        $row = $this->authorizeRecovery()->detail($type, $id);
+        if ($row === null) {
+            throw new \FOSSBilling\Core\Exception\InformationException('This recovery record no longer needs attention.', null, 404);
+        }
+
+        return $app->render('mod_molliepayments_recovery', ['record' => $row]);
+    }
+
+    private function authorizeRecovery(): \Box\Mod\Molliepayments\RecoveryService
+    {
+        $this->di['is_admin_logged'];
+        $staff = $this->di['mod_service']('Staff');
+        $staff->checkPermissionsAndThrowException('molliepayments', 'view_recovery');
+        $staff->checkPermissionsAndThrowException('invoice', 'view');
+        $this->di['mod_service']('Molliepayments');
+
+        return new \Box\Mod\Molliepayments\RecoveryService($this->di['em']->getConnection());
     }
 
     private function authorize(): void

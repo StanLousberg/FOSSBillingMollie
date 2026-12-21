@@ -63,4 +63,14 @@ class MollieCustomer
 
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     public ?\DateTimeImmutable $deletionDueAt = null;
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $deletionStartedAt = null;
+    #[ORM\Column(type: Types::INTEGER, nullable: true)]
+    public ?int $deletionRetries = null;
+
+    #[ORM\Column(length: 32, nullable: true)]
+    public ?string $recoveryNotified = null;
+
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $recoveryNoticeAt = null;
 }

@@ -208,7 +208,7 @@ test('client UI translates payment states and only offers appropriate actions', 
     ['ready', false, 'Your payment and authorization have been verified.'],
     ['pending_mandate', false, 'Your payment is complete. We are verifying your payment authorization.'],
     ['payment_failed', true, 'Your previous payment was unsuccessful. You can try again.'],
-    ['manual_review', false, 'This payment requires review. Please contact support before trying again.'],
+    ['manual_review', false, 'The payment outcome needs review. Contact support before making another payment.'],
     ['mandate_invalid', false, 'Your payment is complete, but authorization could not be verified. Please contact support.'],
 ]);
 
@@ -432,3 +432,9 @@ test('historical Bootstrap page remains accessible and distinguishes partial or 
         expect($html)->toContain('Renewal interval changed; new consent is required for that interval.');
     }
 })->with(['canceled', 'scheduled', 'period', 'all']);
+
+test('paid invoice under authorization review does not imply the original payment is unresolved', function (): void {
+    expect(mollieRenderOnboarding(['status' => 'manual_review', 'invoice_paid' => true, 'can_pay' => false]))
+        ->toContain('This invoice is paid. Automatic collection still requires review.')
+        ->not->toContain('The payment outcome needs review.');
+});

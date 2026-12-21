@@ -224,7 +224,7 @@ test('MariaDB database deadlock errors roll back settlement and allow a fresh ve
         $ctx->db->executeStatement("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Injected database deadlock'");
     });
     $ctx->status = 'paid';
-    expect(fn () => mollieWebhook($ctx))->toThrow(Payment_Exception::class, 'needs reconciliation')
+    expect(fn () => mollieWebhook($ctx))->toThrow(Box\Mod\Invoice\Exception\RetryableCallbackException::class, 'database contention')
         ->and(mollieBalance($ctx))->toBe(1000);
     $ctx->db->close();
     $retry = mollieMariaContext(false);
@@ -687,7 +687,7 @@ test('MariaDB repeated cron reads add no transactions events or financial mutati
     $events = 0;
     $ctx->di['event_dispatcher']->addListener(Box\Mod\Invoice\Event\AfterAdminInvoicePaymentReceivedEvent::class, static function () use (&$events): void { ++$events; });
     for ($i = 0; $i < 3; ++$i) {
-        $ctx->db->update('molliepayments_attempt', ['updated_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-360)], ['id' => $row['id']]);
+        $ctx->db->update('molliepayments_attempt', ['updated_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-360), 'mandate_retry_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-1)], ['id' => $row['id']]);
         expect($ctx->payments->retryPendingMandates())->toBe(1)
             ->and($ctx->db->fetchAllAssociative("SELECT * FROM {$table} ORDER BY id"))->toBe($transactions)
             ->and($ctx->db->fetchAllAssociative('SELECT * FROM client_balance ORDER BY id'))->toBe($ledger);
@@ -926,7 +926,11 @@ test('MariaDB independent subscription workers reserve one provider post and one
         $worker = static function () use ($requests): void {
             $child = mollieOnboarding(mollieMariaContext(false), false);
             mollieSubscriptionProvider($child, static fn () => file_put_contents($requests, "POST\n", FILE_APPEND | LOCK_EX));
-            mollieProvisionSubscription($child);
+            try {
+                mollieProvisionSubscription($child);
+            } catch (Payment_Exception $error) {
+                expect($error->getMessage())->toContain('provisioning is busy');
+            }
             $child->db->close();
         };
         mollieMariaWorkers([$worker, $worker]);
@@ -986,12 +990,19 @@ test('MariaDB independent native callback claims settle one Mollie renewal recei
             'amount' => ['currency' => 'EUR', 'value' => '12.34'],
         ]);
         $tx = $child->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
-        $child->transactionService->preProcessTransaction($tx);
-        $child->transactionService->preProcessTransaction($tx);
+        try {
+            $child->transactionService->preProcessTransaction($tx);
+        } catch (Box\Mod\Invoice\Exception\RetryableCallbackException $error) {
+            expect($error->getMessage())->toContain('processing is busy');
+            expect($child->di['em']->find(Box\Mod\Invoice\Entity\Transaction::class, $id)->getStatus())->toBe('received');
+        }
         $child->db->close();
     };
     mollieMariaWorkers(array_map(static fn (int $id) => static fn () => $worker($id), $transactions));
 
+    foreach ($transactions as $id) {
+        $worker($id);
+    }
     $check = mollieMariaContext(false);
     expect((int) $check->db->fetchOne("SELECT COUNT(*) FROM client_balance WHERE type = 'transaction'"))->toBe(2)
         ->and((int) $check->db->fetchOne("SELECT COUNT(*) FROM invoice WHERE status = 'paid'"))->toBe(2);
@@ -1058,10 +1069,18 @@ test('MariaDB concurrent Mollie renewal callbacks settle once and keep the overp
             'paidAt' => date(DATE_ATOM), 'amount' => ['currency' => 'EUR', 'value' => '15.00'],
         ]);
         $tx = $child->em->find(Box\Mod\Invoice\Entity\Transaction::class, $id);
-        $child->transactionService->preProcessTransaction($tx);
+        try {
+            $child->transactionService->preProcessTransaction($tx);
+        } catch (Box\Mod\Invoice\Exception\RetryableCallbackException $error) {
+            expect($error->getMessage())->toContain('processing is busy');
+            expect($child->di['em']->find(Box\Mod\Invoice\Entity\Transaction::class, $id)->getStatus())->toBe('received');
+        }
         $child->db->close();
     };
     mollieMariaWorkers(array_map(static fn (int $id): Closure => static fn () => $webhook($id), $ids));
+    foreach ($ids as $id) {
+        $webhook($id);
+    }
     $check = mollieMariaContext(false, $sourceId);
     expect($check->em->find(Invoice::class, $renewalId)->getStatus())->toBe('paid')
         ->and(mollieBalance($check))->toBe(266)

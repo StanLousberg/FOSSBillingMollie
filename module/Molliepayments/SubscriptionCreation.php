@@ -103,6 +103,9 @@ final class SubscriptionCreation
             }
         } catch (\Mollie\Api\Exceptions\ApiException $error) {
             $code = $error->getStatusCode();
+            if ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
+                $this->attempts->update($id, ['subscription_retry_at' => Timestamps::retryAt(1, $error->retryAfterSeconds ?? 0)]);
+            }
             $body = $error->getResponse()->json();
             $rejected = $operation === 'POST' && in_array($code, [401, 403, 404, 415, 422], true);
             if ($rejected) {
@@ -141,7 +144,7 @@ final class SubscriptionCreation
         $this->di['logger']->info('MolliePayments provider creation verified for order {order_id}, invoice {invoice_id}, attempt {attempt_id}.', $context);
         if ($this->orderEnded($order->getId())) {
             $this->cancelRemote($client, $request, $sid);
-            $this->attempts->update($id, ['subscription_terminated_at' => Timestamps::now()]);
+            $this->attempts->update($id, ['subscription_terminated_at' => Timestamps::now(), 'error' => null]);
 
             return;
         }
@@ -167,7 +170,7 @@ final class SubscriptionCreation
             }
             $status = $this->nativeStatus($remote);
             $endedAtProvider = $status === 'canceled';
-            if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled')) {
+            if ($status !== 'canceled' && ($this->orderEnded((int) $attempt['subscription_order_id']) || $native?->getStatus() === 'canceled' || in_array($attempt['error'], ['subscription_cancellation_pending', 'subscription_cancel_expired'], true))) {
                 $this->cancelRemote($client, $request, $sid);
                 $status = 'canceled';
             }
@@ -181,11 +184,13 @@ final class SubscriptionCreation
                 return;
             }
             if ($status === 'canceled') {
-                $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+                $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now(), 'error' => null]);
 
                 return;
             }
             $this->assertIdentity($remote, $request);
+        } catch (\Mollie\Api\Exceptions\TooManyRequestsException $error) {
+            throw Support\ProviderUnavailableException::forProvider('Mollie rate limited subscription recovery.', $error);
         } catch (\Throwable) {
             throw new \Payment_Exception('Mollie subscription recovery requires review of the saved request and provider schedule.', [], 409);
         }
@@ -209,7 +214,7 @@ final class SubscriptionCreation
             (new SubscriptionNotice($this->di))->terminated($native, $attempt, $failure);
         }
         if ($attempt['subscription_terminated_at'] === null) {
-            $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now()]);
+            $this->attempts->update($attempt['id'], ['subscription_terminated_at' => Timestamps::now(), 'error' => null]);
         }
     }
 

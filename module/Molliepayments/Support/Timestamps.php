@@ -13,6 +13,11 @@ final class Timestamps
             ->format('Y-m-d H:i:s');
     }
 
+    public static function retryAt(int $failures, int $retryAfter = 0): string
+    {
+        return self::now(max(min(86400, 300 * (2 ** min(9, max(0, $failures - 1)))), $retryAfter));
+    }
+
     public static function expired(string $createdAt, int $seconds): bool
     {
         return (new \DateTimeImmutable($createdAt, new \DateTimeZone('UTC')))->getTimestamp() + $seconds <= time();

@@ -165,6 +165,8 @@ test('customer test and live mappings stay isolated and select only their saved 
     $ctx->customers->prepareDeletion($ctx->client->getId());
     $ctx->db->delete('client', ['id' => $ctx->client->getId()]);
     $ctx->customers->deletePending();
+    expect((int) $ctx->db->fetchOne("SELECT COUNT(*) FROM molliepayments_customer WHERE status = 'deleted'"))->toBe(1);
+    $ctx->customers->deletePending();
     expect((int) $ctx->db->fetchOne("SELECT COUNT(*) FROM molliepayments_customer WHERE status = 'deleted'"))->toBe(2);
 });
 
@@ -389,7 +391,15 @@ test('client deletion verifies the scoped customer and retries only after native
         $ctx->customerResponse['metadata'] = ['molliepayments_customer' => 'different'];
     }
     $ctx->customers->deletePending($id);
-    if (in_array($outcome, ['foreign', 'outage'], true)) {
+    if ($outcome === 'foreign') {
+        expect(mollieCustomerRow($ctx)['error'])->toBe('customer_deletion_review')
+            ->and(mollieCustomerRow($ctx)['deletion_due_at'])->toBeNull()->and($deletes)->toBe(0);
+        $ctx->customers->deletePending($id);
+        expect($deletes)->toBe(0);
+
+        return;
+    }
+    if ($outcome === 'outage') {
         expect(mollieCustomerRow($ctx)['error'])->toBe('customer_deletion_pending')
             ->and($deletes)->toBe($outcome === 'outage' ? 1 : 0);
         $ctx->customerResponse = null;
@@ -410,4 +420,32 @@ test('native client deletion requires unresolved customer creation to be reconci
     $ctx->db->update('molliepayments_customer', ['customer_id' => null, 'status' => 'creating'], ['id' => mollieCustomerRow($ctx)['id']]);
     $dispatcher = new FOSSBilling\Core\Events\EventDispatcher(static fn () => ['Molliepayments'], static fn () => $ctx->services['molliepayments']);
     expect(fn () => $dispatcher->dispatch(new Box\Mod\Client\Event\BeforeAdminClientDeleteEvent($ctx->client->getId())))->toThrow(Payment_Exception::class, 'Resolve the pending Mollie Customer');
+});
+
+test('customer cleanup backs off successive outages and escalates without a new provider read', function (): void {
+    $ctx = mollieCustomers(molliePaymentContext());
+    mollieResolveCustomer($ctx);
+    $id = $ctx->client->getId();
+    $ctx->customers->prepareDeletion($id);
+    $ctx->db->delete('client', ['id' => $id]);
+    $ctx->customerResponses[Mollie\Api\Http\Requests\DeleteCustomerRequest::class] = MockResponse::error(503, 'Unavailable', 'Temporary');
+    $ctx->customers->deletePending();
+    $first = mollieCustomerRow($ctx);
+    expect((int) $first['deletion_retries'])->toBe(1)
+        ->and($first['error'])->toBe('customer_deletion_pending');
+    $ctx->customers->deletePending();
+    expect((int) mollieCustomerRow($ctx)['deletion_retries'])->toBe(1);
+    $ctx->db->update('molliepayments_customer', ['deletion_due_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-1)], ['id' => $first['id']]);
+    $ctx->customers->deletePending();
+    expect((int) mollieCustomerRow($ctx)['deletion_retries'])->toBe(2)
+        ->and(mollieCustomerRow($ctx)['deletion_due_at'])->toBeGreaterThan($first['deletion_due_at']);
+    $ctx->db->update('molliepayments_customer', [
+        'deletion_due_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-1),
+        'deletion_started_at' => Box\Mod\Molliepayments\Support\Timestamps::now(-604801),
+    ], ['id' => $first['id']]);
+    $requests = count($ctx->customerRequests);
+    $ctx->customers->deletePending();
+    expect(mollieCustomerRow($ctx)['error'])->toBe('customer_deletion_review')
+        ->and(mollieCustomerRow($ctx)['deletion_due_at'])->toBeNull()
+        ->and(count($ctx->customerRequests))->toBe($requests);
 });

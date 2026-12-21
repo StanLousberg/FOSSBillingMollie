@@ -722,8 +722,9 @@ test('subscription discrepancies queue only for authorized staff through the nat
         ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe(6);
 });
 
-test('native issuance compares a shifted Mollie schedule and handles a provider outage without a false discrepancy', function (bool $outage): void {
+test('native issuance compares a shifted Mollie schedule and handles a provider outage without a false discrepancy', function (string $schedule): void {
     $ctx = mollieNativeSubscriptionContext();
+    $expectedMail = $schedule === 'active' ? 2 : 0;
     $ctx->invoice->setStatus('paid');
     $ctx->order->setStatus('active');
     $ctx->em->flush();
@@ -739,19 +740,19 @@ test('native issuance compares a shifted Mollie schedule and handles a provider 
         'idempotency_key' => str_repeat('d', 32), 'created_at' => '2025-01-01 00:00:00', 'updated_at' => '2025-01-01 00:00:00',
     ]);
     $requests = 0;
-    $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di, static function (string $key) use ($ctx, $id, $outage, &$requests) {
+    $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di, static function (string $key) use ($ctx, $id, $schedule, &$requests) {
         expect($key)->toBe($ctx->key);
 
         return Mollie\Api\MollieApiClient::fake([
-            Mollie\Api\Http\Requests\GetSubscriptionRequest::class => static function ($pending) use ($ctx, $id, $outage, &$requests) {
+            Mollie\Api\Http\Requests\GetSubscriptionRequest::class => static function ($pending) use ($ctx, $id, $schedule, &$requests) {
                 ++$requests;
                 expect($pending->createPsrRequest()->getUri()->getPath())->toEndWith('/customers/cst_disposable/subscriptions/sub_disposable');
-                if ($outage) {
+                if ($schedule === 'outage') {
                     throw new RuntimeException('fixture provider unavailable');
                 }
 
                 return Mollie\Api\Fake\MockResponse::ok([
-                    'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => 'active', 'mode' => 'test',
+                    'resource' => 'subscription', 'id' => 'sub_disposable', 'status' => $schedule, 'mode' => 'test',
                     'customerId' => 'cst_disposable', 'mandateId' => 'mdt_disposable', 'interval' => '1 month',
                     '_links' => ['profile' => ['href' => 'https://api.mollie.com/v2/profiles/pfl_disposable']],
                     'metadata' => ['subscription_attempt' => $id], 'nextPaymentDate' => $ctx->order->getExpiresAt()->modify('+4 days')->format('Y-m-d'),
@@ -766,11 +767,12 @@ test('native issuance compares a shifted Mollie schedule and handles a provider 
     $ctx->services['system']->shouldReceive('reserveNextNumericParamValue')->with('invoice_starting_number')->andReturn(43);
     expect($ctx->invoiceService->issueInvoice($renewal, ['use_credits' => false]))->toBeTrue()
         ->and($requests)->toBe(1)
-        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($outage ? 0 : 2)
-        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe($outage ? 0 : 2);
+        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($expectedMail)
+        ->and((int) $ctx->db->fetchOne('SELECT COUNT(*) FROM molliepayments_subscription_discrepancy'))->toBe($expectedMail)
+        ->and(mollieAttempt($ctx)['error'])->toBe($schedule === 'canceled' ? 'subscription_status_pending' : null);
     $notice->issued($renewal->getId());
-    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($outage ? 0 : 2);
-})->with([false, true]);
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe($expectedMail);
+})->with(['active', 'outage', 'canceled']);
 
 function mollieRenewalCallback(object $ctx, string $id, string $date, string $amount = '12.34', string $status = 'paid'): Box\Mod\Invoice\Entity\Transaction
 {
@@ -1286,3 +1288,20 @@ test('subscription chargebacks preserve the renewal receipt and reconcile only i
         ->and($receipt->getInvoice()?->getStatus())->toBe(Invoice::STATUS_PAID)
         ->and($ctx->db->fetchOne('SELECT COUNT(*) FROM client_balance'))->toBe($balanceCount);
 })->with(['valid', 'invalid']);
+
+test('recovery staff notices retry a failed native email queue and deduplicate successful delivery', function (): void {
+    $ctx = mollieNativeSubscriptionContext();
+    $email = mollieSubscriptionNoticeMail($ctx);
+    $ctx->services['staff']->shouldReceive('hasPermission')->with(Mockery::type(Box\Mod\Staff\Entity\Admin::class), 'molliepayments', 'view_recovery')->andReturn(true);
+    $notice = new Box\Mod\Molliepayments\SubscriptionNotice($ctx->di);
+    $id = str_repeat('a', 32);
+    $unavailable = Mockery::mock(EmailService::class);
+    $unavailable->shouldReceive('sendTemplate')->once()->andThrow(new RuntimeException('fixture queue unavailable'));
+    $ctx->services['email'] = $unavailable;
+    expect(fn () => $notice->recovery('payment', $id, 'settlement'))->toThrow(RuntimeException::class)
+        ->and($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(0);
+    $ctx->services['email'] = $email;
+    $notice->recovery('payment', $id, 'settlement');
+    $notice->recovery('payment', $id, 'settlement');
+    expect($ctx->em->getRepository(QueuedEmail::class)->count([]))->toBe(2);
+});

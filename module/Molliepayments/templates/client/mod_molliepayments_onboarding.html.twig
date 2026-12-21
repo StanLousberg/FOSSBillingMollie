@@ -110,7 +110,9 @@
                 'ready': onboarding.historical_authorization ? 'Your payment and mandate have been verified.' : 'Your payment and authorization have been verified.',
                 'payment_failed': 'Your previous payment was unsuccessful. You can try again.',
                 'mandate_invalid': 'Your payment is complete, but authorization could not be verified. Please contact support.',
-                'manual_review': 'This payment requires review. Please contact support before trying again.'
+                'manual_review': onboarding.invoice_paid|default(false)
+                    ? 'This invoice is paid. Automatic collection still requires review. Contact support about future invoices.'
+                    : 'The payment outcome needs review. Contact support before making another payment.'
             } %}
 
             {% if onboarding.status != 'not_started' %}
@@ -118,7 +120,7 @@
                     class="alert {{ onboarding.status in ['manual_review', 'mandate_invalid'] ? 'alert-warning' : 'alert-secondary' }}"
                     role="status"
                 >
-                    {{ messages[onboarding.status]|default('Please check your invoice or contact support.') }}
+                    {{ messages[onboarding.status]|default('Please check your invoice or contact support.')|trans }}
                 </div>
             {% endif %}
 

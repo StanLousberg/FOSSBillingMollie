@@ -43,8 +43,10 @@ final class Service implements InjectionAwareInterface
         \FOSSBilling\Core\Doctrine\SchemaSynchronizer::syncEntities($schemaManager, [Entity\MolliePaymentAttempt::class, Entity\MollieCustomer::class, Entity\MollieMandate::class, Entity\MollieMandateSystemAudit::class, Entity\MollieMandateAudit::class, Entity\SubscriptionDiscrepancy::class]);
 
         $email = $this->di['mod_service']('Email');
-        if ($email->getTemplateRepository()->findOneByActionCode(self::CHARGEBACK_TEMPLATE) === null) {
-            $email->resetTemplateByCode(self::CHARGEBACK_TEMPLATE);
+        foreach ([self::CHARGEBACK_TEMPLATE, 'mod_molliepayments_recovery'] as $template) {
+            if ($email->getTemplateRepository()->findOneByActionCode($template) === null) {
+                $email->resetTemplateByCode($template);
+            }
         }
 
         return true;
@@ -154,6 +156,12 @@ final class Service implements InjectionAwareInterface
         $this->customers()->deletePending();
     }
 
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function notifyRecovery(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
+    {
+        (new RecoveryService($this->di['em']->getConnection()))->notify(new SubscriptionNotice($this->di), $this->di['logger']);
+    }
+
     public function customers(): CustomerService
     {
         return new CustomerService($this->di);
@@ -166,7 +174,7 @@ final class Service implements InjectionAwareInterface
 
     public function getModulePermissions(): array
     {
-        return ['manage_settings' => [], 'view_mandates' => [], 'sync_mandates' => [], 'revoke_mandates' => []];
+        return ['manage_settings' => [], 'view_mandates' => [], 'view_recovery' => [], 'sync_mandates' => [], 'revoke_mandates' => []];
     }
 
     public function testConnection(): array

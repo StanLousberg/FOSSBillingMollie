@@ -160,9 +160,12 @@ final class MandateService
             $changes = $this->onOutage($attempt);
             $category = 'provider_unavailable';
         } catch (ApiException $error) {
-            $transient = $error->getStatusCode() >= 500 || in_array($error->getStatusCode(), [408, 429], true);
+            $transient = Support\CallbackFailure::transient(Support\CallbackFailure::providerReason($error));
             $changes = $transient ? $this->onOutage($attempt) : ['onboarding_status' => 'manual_review', 'mandate_verified_at' => null];
             $category = $transient ? 'provider_unavailable' : 'provider_rejected';
+            if ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
+                $changes['mandate_retry_at'] = max($attempt['mandate_retry_at'], Support\Timestamps::retryAt(1, $error->retryAfterSeconds ?? 0));
+            }
         } catch (\Psr\Http\Client\ClientExceptionInterface) {
             $changes = $this->onOutage($attempt);
             $category = 'provider_unavailable';

@@ -1,0 +1,6 @@
+{% block subject %}{{ 'MolliePayments recovery needs attention'|trans }}{% endblock %}
+
+{% block content %}
+<p>{{ 'A MolliePayments operation needs staff review. Open the recovery record for the saved references and reconciliation instructions.'|trans }}</p>
+<p><a href="{{ recovery_url }}">{{ 'Review recovery record'|trans }}</a></p>
+{% endblock %}

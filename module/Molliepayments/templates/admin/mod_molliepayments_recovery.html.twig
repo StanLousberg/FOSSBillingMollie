@@ -1,0 +1,103 @@
+{% extends 'layout_default.html.twig' %}
+{% set active_menu = 'extensions' %}
+{% set problems = {
+    creation: 'Payment creation unresolved',
+    settlement: 'Verified payment awaiting settlement',
+    renewal_settlement: 'Verified renewal payment awaiting reconciliation',
+    mandate: 'Mandate verification incomplete',
+    provisioning: 'Subscription provisioning incomplete',
+    subscription_status: 'Mollie subscription status changed',
+    cancellation: 'Subscription cancellation unconfirmed',
+    cleanup: 'Customer deletion incomplete',
+    customer_mapping: 'Customer mapping requires review'
+} %}
+{% set reasons = {
+    native_renewal: 'The provider receipt was verified. Native processing or completion still requires review.',
+    unknown_write: 'Mollie may have accepted the original request.',
+    creation_blocked: 'The original creation request requires reconciliation before checkout can continue.',
+    request_rejected: 'Mollie rejected the saved subscription request.',
+    retry_expired: 'The automatic recovery window has expired.',
+    mandate_review: 'The mandate could not be verified within the recovery window or its saved context needs review.',
+    mandate_invalid: 'Mollie reported an invalid or unavailable mandate.',
+    cleanup_blocked: 'The recovery window elapsed or the saved provider context needs review.',
+    context_changed: 'The saved Mollie profile no longer matches.'
+} %}
+{% block meta_title %}{{ 'MolliePayments recovery'|trans }}{% endblock %}
+{% block breadcrumbs %}
+<ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="{{ 'extension'|url }}">{{ 'Extensions'|trans }}</a></li>
+    <li class="breadcrumb-item"><a href="{{ 'molliepayments/recovery'|url }}">{{ 'MolliePayments recovery'|trans }}</a></li>
+</ol>
+{% endblock %}
+{% block content %}
+<div class="card">
+    <div class="card-header">
+        <h1 class="card-title">{{ (record is defined ? problems[record.problem] : 'MolliePayments recovery')|trans }}</h1>
+    </div>
+    {% if record is defined %}
+        <div class="card-body">
+            {% if record.reason %}<p>{{ reasons[record.reason]|trans }}</p>{% endif %}
+            <dl class="row">
+                {% set fields = {
+                    'Record ID': record.id, 'Invoice': record.invoice_id, 'Client ID': record.client_id,
+                    'Gateway ID': record.gateway_id, 'Environment': record.environment, 'Mollie payment': record.payment_id,
+                    'Mollie renewal payment': record.renewal_payment_id, 'Native transaction': record.transaction_id,
+                    'Mollie customer': record.customer_id, 'Mollie subscription': record.subscription_id, 'Mollie mandate': record.mandate_id,
+                    'Last update': record.updated_at, 'Next recorded retry': record.retry_at
+                } %}
+                {% for label, value in fields %}
+                    {% if value is not null %}
+                        <dt class="col-sm-4">{{ label|trans }}</dt>
+                        <dd class="col-sm-8 text-break">{{ value }}</dd>
+                    {% endif %}
+                {% endfor %}
+            </dl>
+            {% if record.problem in ['creation', 'settlement'] %}
+                <p>{{ 'Find the original payment in the matching Mollie environment. Confirm its details against the invoice, then run authenticated reconciliation from the host CLI. Keep the existing payment reserved while its outcome is unresolved.'|trans }}</p>
+                <code class="text-break">php module/Molliepayments/bin/reconcile.php /path/to/FOSSBilling/src {{ record.id }} {{ record.payment_id ?? 'PAYMENT_ID' }}</code>
+            {% elseif record.problem == 'renewal_settlement' %}
+                <p>{{ 'Review the original transaction and any existing account credit. Use Process on that transaction to retry through native accounting after resolving the reported error.'|trans }}</p>
+                <a class="btn" href="{{ ('invoice/transaction/' ~ record.transaction_id)|url }}">{{ 'Open native transaction'|trans }}</a>
+            {% elseif record.problem == 'cancellation' %}
+                <p>{{ 'Check the subscription status in Mollie, then retry cancellation on the matching FOSSBilling subscription. Confirm the provider and native records both show termination.'|trans }}</p>
+            {% elseif record.problem in ['provisioning', 'subscription_status'] %}
+                <p>{{ 'Compare the saved invoice and subscription with the Mollie schedule. If the subscription already exists, preserve its original ID and reconcile the native registration using the saved request.'|trans }}</p>
+                <code class="text-break">php module/Molliepayments/bin/reconcile-subscription.php /path/to/FOSSBilling/src {{ record.id }}</code>
+            {% elseif record.problem == 'mandate' %}
+                <p>{{ 'Check the original payment and mandate in Mollie and review the customer mandate in FOSSBilling. Keep the paid invoice separate from any new authorization.'|trans }}</p>
+            {% elseif record.problem == 'cleanup' %}
+                <p>{{ 'Verify the saved customer in the matching Mollie profile and confirm the FOSSBilling client was removed before completing cleanup.'|trans }}</p>
+                <code class="text-break">php module/Molliepayments/bin/retry-customer-deletion.php /path/to/FOSSBilling/src {{ record.id }}</code>
+            {% else %}
+                <p>{{ 'Find the original customer in the matching Mollie profile and use the host recovery command to verify and attach its ID.'|trans }}</p>
+                <code class="text-break">php module/Molliepayments/bin/recover-customer.php /path/to/FOSSBilling/src {{ record.client_id }} {{ record.gateway_id }} {{ record.id }} CUSTOMER_ID</code>
+            {% endif %}
+        </div>
+    {% else %}
+        <div class="table-responsive">
+            <table class="table table-vcenter card-table">
+                <thead><tr><th>{{ 'Issue'|trans }}</th><th>{{ 'Reference'|trans }}</th><th>{{ 'Environment'|trans }}</th><th class="d-none d-md-table-cell">{{ 'Last update'|trans }}</th><th class="d-none d-md-table-cell">{{ 'Next recorded retry'|trans }}</th></tr></thead>
+                <tbody>
+                    {% for row in rows %}
+                        <tr>
+                            <td><a href="{{ ('molliepayments/recovery/' ~ row.record_type ~ '/' ~ row.id)|url }}">{{ problems[row.problem]|trans }}</a></td>
+                            <td>{{ row.invoice_id ? ('Invoice'|trans ~ ' #' ~ row.invoice_id) : ('Client ID'|trans ~ ' ' ~ row.client_id) }}</td>
+                            <td>{{ row.environment }}</td>
+                            <td class="d-none d-md-table-cell">{{ row.updated_at }}</td>
+                            <td class="d-none d-md-table-cell">{{ row.retry_at ?? '—' }}</td>
+                        </tr>
+                    {% else %}
+                        <tr><td colspan="5">{{ 'No MolliePayments recovery records need attention.'|trans }}</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if page > 1 or has_next %}
+            <div class="card-footer d-flex gap-2">
+                {% if page > 1 %}<a class="btn" href="{{ 'molliepayments/recovery'|url }}?page={{ page - 1 }}">{{ 'Previous'|trans }}</a>{% endif %}
+                {% if has_next %}<a class="btn" href="{{ 'molliepayments/recovery'|url }}?page={{ page + 1 }}">{{ 'Next'|trans }}</a>{% endif %}
+            </div>
+        {% endif %}
+    {% endif %}
+</div>
+{% endblock %}

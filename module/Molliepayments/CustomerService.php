@@ -72,7 +72,7 @@ final class CustomerService
         $db->executeStatement("UPDATE molliepayments_customer SET deletion_due_at = ? WHERE client_id = ? AND status <> 'deleted'", [Support\Timestamps::now(), $clientId]);
     }
 
-    public function deletePending(?int $clientId = null): void
+    public function deletePending(?int $clientId = null, ?string $mappingId = null): void
     {
         $db = $this->customers->connection;
         if ($db->isTransactionActive()) {
@@ -80,29 +80,73 @@ final class CustomerService
         }
         if ($clientId !== null) {
             // Include mappings reserved between the before-delete event and the native client row lock.
-            $db->executeStatement("UPDATE molliepayments_customer SET deletion_due_at = ? WHERE client_id = ? AND deletion_due_at IS NULL AND status <> 'deleted'", [Support\Timestamps::now(), $clientId]);
+            $db->executeStatement("UPDATE molliepayments_customer SET deletion_due_at = ? WHERE client_id = ? AND deletion_due_at IS NULL AND status <> 'deleted' AND (error IS NULL OR error <> 'customer_deletion_review')", [Support\Timestamps::now(), $clientId]);
         }
-        $query = 'SELECT c.id FROM molliepayments_customer c WHERE c.deletion_due_at <= ? AND NOT EXISTS (SELECT 1 FROM client n WHERE n.id = c.client_id)';
-        $ids = $clientId === null
-            ? $db->fetchFirstColumn($query . ' ORDER BY c.deletion_due_at, c.id LIMIT 25', [Support\Timestamps::now()])
-            : $db->fetchFirstColumn($query . ' AND c.client_id = ?', [Support\Timestamps::now(), $clientId]);
+        $now = Support\Timestamps::now();
+        $where = 'WHERE (c.lease IS NULL OR c.lease_until < ?) AND NOT EXISTS (SELECT 1 FROM client n WHERE n.id = c.client_id)';
+        if ($mappingId !== null) {
+            $ids = $db->fetchFirstColumn("SELECT c.id FROM molliepayments_customer c $where AND c.id = ? AND c.status = 'deletion_pending' AND (c.deletion_due_at IS NULL OR c.deletion_due_at <= ?)", [$now, $mappingId, $now]);
+        } else {
+            $params = [$now];
+            if ($clientId !== null) {
+                $where .= ' AND c.client_id = ?';
+                $params[] = $clientId;
+            }
+            $ids = $db->fetchFirstColumn(
+                "SELECT id FROM (
+                    SELECT c.id, c.deletion_due_at, ROW_NUMBER() OVER (PARTITION BY c.client_id ORDER BY c.deletion_due_at, c.id) AS position_in_customer
+                      FROM molliepayments_customer c $where AND c.deletion_due_at <= ?
+                ) candidates WHERE position_in_customer = 1 ORDER BY deletion_due_at, id LIMIT 5",
+                [...$params, $now],
+            );
+        }
         foreach ($ids as $id) {
             $lease = bin2hex(random_bytes(16));
             if (!$this->customers->acquire($id, $lease)) {
                 continue;
             }
             try {
-                $row = $db->fetchAssociative('SELECT * FROM molliepayments_customer WHERE id = ? AND deletion_due_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM client WHERE id = molliepayments_customer.client_id)', [$id]);
-                if (!$row) {
+                $row = $db->fetchAssociative('SELECT * FROM molliepayments_customer WHERE id = ? AND NOT EXISTS (SELECT 1 FROM client WHERE id = molliepayments_customer.client_id)', [$id]);
+                if (!$row || $row['deletion_due_at'] > Support\Timestamps::now()
+                    || ($mappingId === null && $row['deletion_due_at'] === null)
+                    || ($mappingId !== null && $row['status'] !== 'deletion_pending')) {
                     continue;
                 }
-                $this->deleteProviderCustomer($row);
-                $this->customers->update($id, $lease, ['status' => 'deleted', 'deletion_due_at' => null, 'error' => null]);
-            } catch (\Throwable) {
-                $this->customers->update($id, $lease, ['status' => 'deletion_pending', 'error' => 'customer_deletion_pending', 'deletion_due_at' => Support\Timestamps::now(900)]);
+                $started = $row['deletion_started_at'] ?? Support\Timestamps::now();
+                if ($mappingId === null && Support\Timestamps::expired($started, 604800)) {
+                    $this->customers->update($id, $lease, ['status' => 'deletion_pending', 'error' => 'customer_deletion_review', 'deletion_due_at' => null]);
+                    continue;
+                }
+                $failures = (int) $row['deletion_retries'] + 1;
+                $this->customers->update($id, $lease, [
+                    'status' => 'deletion_pending', 'error' => 'customer_deletion_pending', 'deletion_started_at' => $started,
+                    'deletion_retries' => $failures, 'deletion_due_at' => Support\Timestamps::retryAt($failures),
+                ]);
+                try {
+                    $this->deleteProviderCustomer($row);
+                    $this->customers->update($id, $lease, ['status' => 'deleted', 'deletion_due_at' => null, 'error' => null]);
+                } catch (\Throwable $error) {
+                    $reason = Support\CallbackFailure::providerReason($error);
+                    if (!Support\CallbackFailure::transient($reason)) {
+                        $this->customers->update($id, $lease, ['error' => 'customer_deletion_review', 'deletion_due_at' => null]);
+                    } elseif ($error instanceof \Mollie\Api\Exceptions\TooManyRequestsException) {
+                        $this->customers->update($id, $lease, ['deletion_due_at' => Support\Timestamps::retryAt($failures, $error->retryAfterSeconds ?? 0)]);
+                    }
+                }
             } finally {
                 $this->customers->release($id, $lease);
             }
+        }
+    }
+
+    public function retryCustomerDeletion(string $mappingId): void
+    {
+        if (PHP_SAPI !== 'cli' || !preg_match('/^[a-f0-9]{32}$/D', $mappingId)) {
+            throw new \Payment_Exception('Invalid customer cleanup request.', [], 403);
+        }
+        $this->deletePending(mappingId: $mappingId);
+        if ($this->customers->connection->fetchOne('SELECT status FROM molliepayments_customer WHERE id = ?', [$mappingId]) !== 'deleted') {
+            throw new \Payment_Exception('Customer cleanup remains unresolved.');
         }
     }
 
