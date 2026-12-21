@@ -107,3 +107,11 @@ On Core `e2a9dbc91`, cancellation confirmation updates the subscription and its 
 ## Client invoice credit API dispatch
 
 On Core `e2a9dbc91`, the signed-in invoice template calls `client.balance_get_total`. The dispatcher interprets the first segment as a module name and attempts to load a Balance module. The credit method actually lives in `Client\Api\Client`, so the native template needs the dispatch name `client.client_balance_get_total`. Enabling an extension cannot resolve this call on the current checkout because it ships no Balance module.
+
+See [the three upstream issue drafts](PR24_UPSTREAM_ISSUE_DRAFTS.md) for reproductions and regression criteria. These Core changes are outside the adapter. The template correction was applied separately to the disposable test host. It restored signed-in invoice rendering and checkout. It is not part of the adapter diff.
+
+## Operational handling of an ambiguous Mollie retry chain
+
+A previously verified exact payment association can be reused. For a new payment ID, unresolved failures are scoped to the same gateway, provider subscription and source invoice. An unbound failure remains ambiguous without a completed, allocated Mollie receipt that demonstrably follows it. A known term paid independently can still have outstanding provider retries. Mollie does not supply a documented term or retry-parent identifier per receipt. New receipts can therefore remain unallocated even when the subscription continues collecting.
+
+Staff can compare provider and native audit records, confirm provider termination, and check payments still in flight before arranging manual payment through an eligible gateway. Cancellation preserves the original order reservation, so it does not permit automatic re-enrollment on that order. A staff warning could expose unallocated receipts without changing subscription state. Any policy to cancel continued collection requires an explicit operational decision and does not resolve existing receipts or release the issued draft.
