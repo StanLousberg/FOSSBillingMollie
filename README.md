@@ -12,6 +12,8 @@ The Test preview retains verified receipts when the renewal term is ambiguous. C
 
 MolliePayments owns provider communication and payment-attempt idempotency. FOSSBilling owns balances, invoice pricing/tax, accounting and activation. Existing account credit is never reserved or split by this adapter; unsupported partial invoice allocations fail closed.
 
+Mollie gateway refunds for one-time and subscription payments are deferred pending native FOSSBilling support for Mollie receipts and asynchronous refunds. See [refund limitations](docs/PAYMENTS.md#refund-limitations).
+
 Normal checkout offers the authorization page to an authenticated owner of a native-eligible single-order invoice. Combined, mixed and otherwise ineligible invoices can use **Pay once** where allowed. Automatic-only mode refuses them explicitly. A first payment pays the initial invoice and records consent for the exact order. Historical consent and verification remain available for earlier attempts.
 
 The recurring authorization page names your configured company and lists each recurring product and its current renewal price (after native renewal discounts, excluding tax) separately from the first invoice payment (including tax). The Test preview authorizes a fixed charge equal to the first invoice total using the mandate established through Hosted Checkout. FOSSBilling issues renewal invoices independently.

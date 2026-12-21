@@ -6,6 +6,14 @@ MolliePayments implements one-time Mollie Checkout through FOSSBilling's native 
 
 Customer creation/reuse, explicit first-payment onboarding and provider mandate verification are implemented as described below. The opt-in disposable Test preview covers Mollie Subscription creation, native registration, receipt processing, failure and termination notices, mandate reconciliation, cancellation and discrepancy notices. Refunds and chargeback accounting remain outside this phase. See [the subscription creation flow](SUBSCRIPTIONS_CREATION.md).
 
+## Refund limitations
+
+MolliePayments cannot issue full or partial refunds through the native FOSSBilling administrator action, including for subscription renewals. FOSSBilling 0.8.9 has no gateway refund dispatch. The development host at `e2a9dbc91` has a gateway refund path, but its receipt lookup accepts Stripe IDs and specific PayPal receipts only. Mollie receipts use `tr_…` IDs and never reach the adapter. An offline refund document or an account-credit refund does not send money through Mollie. [FOSSBilling 0.8.9 invoice service](https://github.com/FOSSBilling/FOSSBilling/blob/0.8.9/src/modules/Invoice/Service.php)
+
+The development host treats a returned provider refund ID as success and writes the native refund records. Mollie can return an ID while a refund is queued, pending or processing, and processing can later fail. Throwing after an accepted request rolls back the native records even though the refund can still complete at Mollie. A timeout can also leave the result unknown. Mollie's idempotency window is one hour, so a fresh administrator request is not a safe way to resolve an unknown outcome. [Create refund](https://docs.mollie.com/reference/create-refund), [Get refund](https://docs.mollie.com/reference/get-refund), [Refund statuses](https://docs.mollie.com/docs/refunds), [API idempotency](https://docs.mollie.com/reference/api-idempotency)
+
+Refund support depends on future native FOSSBilling improvements to receipt lookup and reconciliation of asynchronous or uncertain refunds. Refunds issued directly in the Mollie Dashboard are not automatically reconciled with FOSSBilling accounting.
+
 ## Enable and validate
 
 Follow [INSTALLATION.md](INSTALLATION.md) for dependencies, links, schema upgrades and saved credentials. Keep the existing public HTTPS system URL reachable; all callbacks use that native host configuration. Use only disposable customers, orders and issued unpaid invoices in Test mode.
