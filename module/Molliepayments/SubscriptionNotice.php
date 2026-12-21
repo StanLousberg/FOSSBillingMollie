@@ -20,6 +20,7 @@ use Box\Mod\Order\Entity\Order;
 use Box\Mod\Staff\Entity\Admin;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Mollie\Api\Http\Requests\GetSubscriptionRequest;
+use Mollie\Api\Resources\Chargeback;
 use Mollie\Api\Resources\Payment;
 
 final class SubscriptionNotice
@@ -219,7 +220,8 @@ final class SubscriptionNotice
                 $db->insert('molliepayments_subscription_discrepancy', ['fingerprint' => $fingerprint]);
                 $email = $this->di['mod_service']('Email');
                 if (!$email->sendTemplate($message)
-                    && $email->getTemplateRepository()->findOneBy(['actionCode' => $message['code']])?->isEnabled() !== false) {
+                    && ($message['code'] === 'mod_molliepayments_chargeback'
+                        || $email->getTemplateRepository()->findOneBy(['actionCode' => $message['code']])?->isEnabled() !== false)) {
                     throw new \UnexpectedValueException();
                 }
             });
@@ -228,6 +230,24 @@ final class SubscriptionNotice
                 throw $e;
             }
         }
+    }
+
+    public function chargeback(Chargeback $chargeback, Transaction $receipt, int $clientId, ?string $sid): void
+    {
+        $reversed = $chargeback->reversedAt !== null;
+        $fingerprint = hash('sha256', implode(':', ['chargeback', $receipt->getGateway()->getId(), $chargeback->id, $reversed ? 'reversed' : 'received']));
+        $this->queueForInvoiceStaff($fingerprint, [
+            'code' => 'mod_molliepayments_chargeback',
+            'payment_id' => $chargeback->paymentId,
+            'transaction_id' => $receipt->getId(),
+            'chargeback_id' => $chargeback->id,
+            'amount' => $chargeback->amount->value,
+            'currency' => $chargeback->amount->currency,
+            'client_id' => $clientId,
+            'invoice_id' => $receipt->getInvoice()?->getId(),
+            'subscription_id' => $sid,
+            'reversed' => $reversed,
+        ]);
     }
 
     public function compare(Invoice $invoice, Order $order, Client $client, string $sid, int $amount, string $currency, ?string $nextDate): void
@@ -254,21 +274,26 @@ final class SubscriptionNotice
                 'difference' => $currency === $invoice->getCurrency() ? Amount::decimal($amount - $expected) : null,
                 'subscription_id' => $sid, 'next_date' => $nextDate,
             ];
-            $staff = $this->di['mod_service']('Staff');
-            $eligible = false;
-            foreach ($this->di['em']->getRepository(Admin::class)->findBy(['status' => Admin::STATUS_ACTIVE]) as $admin) {
-                if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')) {
-                    continue;
-                }
-                $eligible = true;
-                $recipientFingerprint = hash('sha256', $fingerprint . ':' . $admin->getId());
-                $this->queueOnce($recipientFingerprint, $message + ['to_admin' => $admin->getId()]);
-            }
-            if (!$eligible) {
-                throw new \UnexpectedValueException();
-            }
+            $this->queueForInvoiceStaff($fingerprint, $message);
         } catch (\Throwable) {
             $this->di['logger']->warning('Mollie amount discrepancy notification could not be queued. Review invoice {invoice_id} and subscription {subscription_id}.', ['invoice_id' => $invoice->getId(), 'subscription_id' => $sid, 'expected' => $expected === null ? null : Amount::decimal($expected), 'received' => Amount::decimal($amount), 'currency' => $currency]);
+        }
+    }
+
+    private function queueForInvoiceStaff(string $fingerprint, array $message): void
+    {
+        $staff = $this->di['mod_service']('Staff');
+        $eligible = false;
+        foreach ($this->di['em']->getRepository(Admin::class)->findBy(['status' => Admin::STATUS_ACTIVE]) as $admin) {
+            if ($admin->isCron() || !$staff->hasPermission($admin, 'invoice', 'view')) {
+                continue;
+            }
+            $eligible = true;
+            $recipientFingerprint = hash('sha256', $fingerprint . ':' . $admin->getId());
+            $this->queueOnce($recipientFingerprint, $message + ['to_admin' => $admin->getId()]);
+        }
+        if (!$eligible) {
+            throw new \UnexpectedValueException();
         }
     }
 }

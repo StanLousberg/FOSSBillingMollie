@@ -14,6 +14,18 @@ The development host treats a returned provider refund ID as success and writes 
 
 Refund support depends on future native FOSSBilling improvements to receipt lookup and reconciliation of asynchronous or uncertain refunds. Refunds issued directly in the Mollie Dashboard are not automatically reconciled with FOSSBilling accounting.
 
+## Chargeback handling
+
+Mollie sends the original payment ID to the existing payment webhook when it receives a chargeback. MolliePayments reads the payment and its paginated chargeback collection with the saved gateway credential in its configured environment. It verifies the original native transaction using the saved attempt or the native subscription receipt and authorization. Each chargeback ID, including partial and multiple chargebacks, queues one notice per eligible active administrator with invoice-view permission. An observed reversal (`reversedAt`) queues its own notice. A chargeback already reversed when first observed is reported as reversed.
+
+Each notice identifies the provider payment and chargeback, native transaction, amount and currency, client, and invoice or subscription where available. Staff reconcile the provider movement against the original receipt manually. Chargeback processing preserves the original payment, invoice, ledger and order term. In particular, a charged-back payment with no verifiable original receipt fails closed for operator review.
+
+For an associated subscription, MolliePayments reuses authenticated subscription status and mandate reconciliation. The chargeback itself does not cancel the subscription or invalidate its mandate. Only the affected subscription is checked. Existing termination handling applies if Mollie independently confirms termination. No disputed amount is recollected.
+
+Mollie documents payment webhooks for newly received chargebacks. FOSSBilling cron delivers queued emails. It does not scan settled payments or run the received transaction batch on the supported host revision. If a notice cannot be queued, its deduplication marker rolls back. Retry through a later Mollie callback, the native transaction processing action, or CLI reconciliation after correcting the cause. The chargeback email template must be enabled. Once mail is queued, its delivery and retry limits belong to FOSSBilling's email queue.
+
+A reversal is detected only when another payment callback or [CLI reconciliation](#inspect-and-recover) reads a payment that still exposes chargeback information. Use the original attempt and payment IDs, or the enrollment attempt ID and the already recorded renewal payment ID. The saved gateway credential must still match the original attempt. Mollie's dedicated reversal event is available through the [next-generation webhook API](https://docs.mollie.com/reference/webhooks-new).
+
 ## Enable and validate
 
 Follow [INSTALLATION.md](INSTALLATION.md) for dependencies, links, schema upgrades and saved credentials. Keep the existing public HTTPS system URL reachable; all callbacks use that native host configuration. Use only disposable customers, orders and issued unpaid invoices in Test mode.
@@ -75,7 +87,7 @@ ddev exec php src/modules/Molliepayments/bin/reconcile.php \
 
 This is an authenticated provider fetch, not an override. It cannot settle mismatched data, another customer's invoice, an incorrect amount/currency or an independently paid/canceled invoice. It can bind the missing provider ID after a lost creation response. It creates/reuses a native transaction with sanitized errors. Alternatively, retry an errored callback through the native admin transaction **Process** action after correcting the cause.
 
-- **API unavailable:** the attempt remains reserved. Provider failures return HTTP 503 through `ipn.php` so Mollie can retry. Received non-final transactions are also eligible for native cron reconciliation. Authenticated failed/canceled/expired deliveries are native `processed` audit rows with amount `0.00`, type `unknown`, the provider status and an explanatory note. They are not technical errors and native cron does not retry them.
+- **API unavailable:** the attempt remains reserved. Provider failures return HTTP 503 through `ipn.php` so Mollie can retry. Staff can also reprocess received non-final transactions through native transaction administration. Authenticated failed/canceled/expired deliveries are native `processed` audit rows with amount `0.00`, type `unknown`, the provider status and an explanatory note. They are not technical errors and native cron does not retry them.
 - **Verification mismatch:** stop and compare invoice/client/gateway/environment and provider metadata. Do not force paid status or clear the active slot.
 - **Verified paid / reconciliation required:** received money is preserved in the attempt and the failed native transaction. Check for an independent invoice payment, cancellation, allocation or currency change. Resolve through the host's accounting administration; this integration does not issue refunds or reassign money.
 - **Creation unresolved:** search the Mollie dashboard using the invoice description and attempt metadata. Reconcile a matching payment with the CLI above. Do not delete the attempt or blindly retry after the idempotency window. If no payment can be established, investigate with the provider before any audited manual database repair.

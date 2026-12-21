@@ -1,0 +1,15 @@
+{% block subject %}{{ reversed ? 'Mollie chargeback reversed'|trans : 'Mollie chargeback received'|trans }} ({{ chargeback_id }}){% endblock %}
+
+{% block content %}
+<p>{{ reversed ? 'Mollie reports that this chargeback was reversed.'|trans : 'Mollie reports a chargeback on this payment.'|trans }}</p>
+<ul>
+    <li>{{ 'Chargeback'|trans }} {{ chargeback_id }}</li>
+    <li>{{ 'Amount'|trans }} {{ amount }} {{ currency }}</li>
+    <li>{{ 'Mollie payment'|trans }} {{ payment_id }}</li>
+    <li>{{ 'FOSSBilling transaction'|trans }} #{{ transaction_id }}</li>
+    <li>{{ 'Client'|trans }} #{{ client_id }}</li>
+    {% if invoice_id %}<li>{{ 'Invoice'|trans }} #{{ invoice_id }}</li>{% endif %}
+    {% if subscription_id %}<li>{{ 'Mollie subscription'|trans }} {{ subscription_id }}</li>{% endif %}
+</ul>
+<p>{{ 'FOSSBilling has made no accounting entries for this event. Reconcile it manually against the Mollie settlement and the original receipt.'|trans }}</p>
+{% endblock %}
